@@ -1,0 +1,3 @@
+# This version matches the repository's patched Arduino captive portal.
+# It also installs the tested PlatformIO, esptool, PyYAML and pyserial versions.
+esphome==2024.12.4

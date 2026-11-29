@@ -1,0 +1,47 @@
+# Standalone transparent bridge for ha-solarman. Router credentials are entered
+# on the device's setup hotspot and are never included in this file.
+esphome:
+  name: modbus-bridge-c3
+  friendly_name: Modbus Bridge C3 Lite
+
+esp32:
+  board: esp32-c3-devkitm-1
+  variant: esp32c3
+  framework:
+    type: arduino
+
+logger:
+  baud_rate: 0
+  level: INFO
+
+wifi:
+  power_save_mode: none
+  reboot_timeout: 0s
+  ap:
+    ssid: Modbus-Bridge-C3-Setup
+    password: "12741274"
+
+captive_portal:
+  wifi_only: true
+
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [modbus_bridge, captive_portal]
+
+uart:
+  id: uart_bus
+  tx_pin: GPIO6
+  rx_pin: GPIO7
+  baud_rate: 9600
+  rx_buffer_size: 512
+
+modbus_bridge:
+  id: mb_bridge
+  uart_id: uart_bus
+  de_pin: GPIO5
+  re_pin: GPIO5
+  tcp_port: 502
+  tcp_allowed_clients: 2
+  rtu_response_timeout: 1000

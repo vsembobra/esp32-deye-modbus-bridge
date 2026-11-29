@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""Local UI dev harness: static production UI + synthetic read-only Modbus data."""
+import ast
+import json
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+WWW = ROOT / "firmware" / "data" / "www"
+PROFILE = sys.argv[2] if len(sys.argv) > 2 else "deye_p3"
+prof = json.loads((ROOT / "firmware" / "data" / "profiles" / f"{PROFILE}.json").read_text())
+FLOW_VALS = {
+    "pv_power_sensor": 0, "grid_power_sensor": 14, "load_power_sensor": 807,
+    "battery_power_sensor": 849, "battery_sensor": 81,
+}
+items = []
+for it in prof["items"]:
+    o = {k: it[k] for k in ("key", "name", "group") if k in it}
+    o["platform"] = it.get("platform", "sensor")
+    o["writable"] = it.get("writable", False)
+    if it.get("uom"):
+        o["uom"] = it["uom"]
+    if it.get("lookup"):
+        o["options"] = [l["v"] for l in it["lookup"] if "k" in l]
+    if o["platform"] == "binary_sensor":
+        o["value"] = 1
+    elif o["platform"] == "select":
+        o["text"] = (o.get("options") or ["?"])[0]
+    elif o["platform"] == "time":
+        o["text"] = "00:00"
+    elif o["platform"] == "datetime":
+        o["text"] = "2026-11-11 00:00:00"
+    else:
+        o["value"] = FLOW_VALS.get(it["key"], 0)
+    items.append(o)
+
+STATE = {"ok": True, "uptime_s": 100, "ap_mode": True, "ip": "192.168.4.1",
+         "heap": 170000,
+         "inverters": [{"name": "Inverter", "addr": 1, "profile": PROFILE,
+                        "online": True, "items": len(items)}]}
+ITEMS = {"ok": True, "profile": PROFILE, "name": "Inverter",
+         "layout": prof.get("layout"), "flow": prof.get("flow"), "items": items}
+DEVICES = []
+INPUTS = []
+RULES = []
+MIME = {".html": "text/html", ".js": "text/javascript", ".css": "text/css",
+        ".svg": "image/svg+xml", ".png": "image/png"}
+
+
+def source_values():
+    result = {it["key"]: it.get("text", it.get("value")) for it in ITEMS["items"]}
+    result.update({i["id"]: bool(i.get("state")) for i in INPUTS if i.get("known", True)})
+    return result
+
+
+def eval_node(node, values):
+    """Small Python-AST evaluator used only by the local development mock."""
+    if isinstance(node, ast.Expression):
+        return eval_node(node.body, values)
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float, str, bool)):
+        return node.value
+    if isinstance(node, ast.Name):
+        if node.id not in values:
+            raise ValueError(f"unknown variable: {node.id}")
+        return values[node.id]
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        value = eval_node(node.operand, values)
+        return None if value is None else not bool(value)
+    if isinstance(node, ast.BoolOp):
+        vals = [eval_node(v, values) for v in node.values]
+        if isinstance(node.op, ast.And):
+            if any(v is not None and not bool(v) for v in vals):
+                return False
+            return None if any(v is None for v in vals) else True
+        if any(v is not None and bool(v) for v in vals):
+            return True
+        return None if any(v is None for v in vals) else False
+    if isinstance(node, ast.Compare) and len(node.ops) == 1:
+        left, right = eval_node(node.left, values), eval_node(node.comparators[0], values)
+        if left is None or right is None:
+            return None
+        op = node.ops[0]
+        if isinstance(op, ast.Eq): return left == right
+        if isinstance(op, ast.NotEq): return left != right
+        if isinstance(op, ast.Lt): return left < right
+        if isinstance(op, ast.LtE): return left <= right
+        if isinstance(op, ast.Gt): return left > right
+        if isinstance(op, ast.GtE): return left >= right
+    raise ValueError("unsupported expression")
+
+
+class H(BaseHTTPRequestHandler):
+    def _json(self, obj, status=200):
+        body = json.dumps(obj).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path == "/api/state": return self._json(STATE)
+        if path == "/api/items": return self._json(ITEMS)
+        if path == "/api/profiles": return self._json(["deye_hybrid", "deye_p3"])
+        if path == "/api/wifiscan":
+            return self._json({"ok": True, "running": False, "networks": [
+                {"ssid": "HomeNet", "rssi": -48, "secure": True},
+                {"ssid": "HomeNet-5G", "rssi": -61, "secure": True},
+                {"ssid": "Guest", "rssi": -75, "secure": False}]})
+        if path == "/api/devices": return self._json({"ok": True, "devices": DEVICES})
+        if path == "/api/inputs": return self._json({"ok": True, "inputs": INPUTS})
+        if path == "/api/automation": return self._json({"ok": True, "rules": RULES})
+        if path == "/api/config":
+            return self._json({"ok": True, "config": {"inverters": [
+                {"name": "Inverter", "addr": 1, "profile": PROFILE}]}})
+        f = WWW / ("index.html" if path == "/" else path.lstrip("/"))
+        if not f.is_file(): f = WWW / "index.html"
+        body = f.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", MIME.get(f.suffix, "application/octet-stream"))
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        global DEVICES, INPUTS, RULES
+        path = self.path.split("?")[0]
+        n = int(self.headers.get("Content-Length", 0))
+        try: body = json.loads(self.rfile.read(n) or b"{}")
+        except Exception: body = {}
+        if path == "/api/read":
+            return self._json({"ok": True, "done": True, "req": body.get("req")})
+        if path == "/api/expression":
+            expression = body.get("expression", "")
+            try:
+                expression = expression.replace("&&", " and ").replace("||", " or ")
+                expression = expression.replace("!=", "@").replace("!", " not ").replace("@", "!=")
+                value = eval_node(ast.parse(expression, mode="eval"), source_values())
+            except Exception as exc:
+                return self._json({"ok": False, "error": str(exc)}, 400)
+            state = "UNKNOWN" if value is None else "TRUE" if bool(value) else "FALSE"
+            return self._json({"ok": True, "state": state})
+        if path == "/api/inputs":
+            INPUTS = [{**i, "known": i.get("known", True), "state": i.get("state", False)}
+                      for i in body.get("inputs", [])]
+            return self._json({"ok": True})
+        if path == "/api/devices":
+            DEVICES = [{**d, "known": d.get("known", True), "on": d.get("on", False)}
+                       for d in body.get("devices", [])]
+            return self._json({"ok": True})
+        if path == "/api/device":
+            for device in DEVICES:
+                if device["id"] == body.get("id"): device["on"] = body.get("on", False)
+            return self._json({"ok": True})
+        if path == "/api/automation":
+            RULES = [{**r, "state": r.get("state", "UNKNOWN"),
+                      "phase": r.get("phase", "BASELINE"),
+                      "confirmed_state": r.get("confirmed_state", "UNKNOWN"),
+                      "remaining_s": r.get("remaining_s", 0)} for r in body.get("rules", [])]
+            return self._json({"ok": True})
+        if path == "/api/write":
+            key, value = body.get("key"), body.get("value")
+            for it in ITEMS["items"]:
+                if it["key"] == key:
+                    if it["platform"] in ("select", "time", "datetime"):
+                        it["text"] = value
+                        it.pop("value", None)
+                    else: it["value"] = value
+            print(f"mock write: {key} = {value!r}")
+            return self._json({"ok": True})
+        if path == "/api/log":
+            print("UI:", body.get("msg"))
+            return self._json({"ok": True})
+        self._json({"ok": True})
+
+    def log_message(self, *args):
+        pass
+
+
+if __name__ == "__main__":
+    port = int(sys.argv[1]) if len(sys.argv) > 1 else 7100
+    print(f"mock UI on http://localhost:{port} (profile {PROFILE})")
+    ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()

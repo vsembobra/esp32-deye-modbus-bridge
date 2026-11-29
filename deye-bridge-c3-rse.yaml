@@ -1,0 +1,59 @@
+esphome:
+  name: deye-bridge-c3-rse
+  friendly_name: Deye Bridge C3 RSE
+
+esp32:
+  board: esp32-c3-devkitm-1
+  variant: esp32c3
+  framework:
+    # ESPHome 2024.12 only provides the wildcard DNS server required for
+    # automatic captive-portal discovery when using the Arduino framework.
+    type: arduino
+
+logger:
+  level: INFO
+
+api:
+  reboot_timeout: 0s
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+# Router credentials are deliberately omitted. On first boot, or whenever the
+# saved network is unavailable, connect a phone to Deye-Bridge-C3-Setup and use
+# the captive portal (normally opened automatically, or at http://192.168.4.1/).
+wifi:
+  output_power: 8.5dB
+  power_save_mode: none
+  reboot_timeout: 0s
+  ap:
+    ssid: "Deye-Bridge-C3-Setup"
+    password: "12741274"
+
+captive_portal:
+
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [modbus_bridge, captive_portal]
+
+# ESP32-C3 UART side of the RS485 transceiver:
+# GPIO6 -> DI, GPIO7 <- RO, GPIO5 -> combined DE and /RE (RSE).
+uart:
+  id: uart_bus
+  tx_pin: GPIO6
+  rx_pin: GPIO7
+  baud_rate: 9600
+  rx_buffer_size: 512
+
+modbus_bridge:
+  id: mb_bridge
+  uart_id: uart_bus
+  de_pin: GPIO5
+  re_pin: GPIO5
+  rtu_response_timeout: 600
+  tcp_port: 502
