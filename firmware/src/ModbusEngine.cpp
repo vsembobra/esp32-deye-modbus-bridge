@@ -1,5 +1,6 @@
 #include "ModbusEngine.h"
 #include "Codec.h"
+#include "StateLock.h"
 #include <algorithm>
 #include <cstring>
 
@@ -45,6 +46,9 @@ constexpr uint32_t RESPONSE_TIMEOUT_MS = 800;
 constexpr uint32_t RAW_BUS_WAIT_MS = 1000;
 constexpr size_t MAX_RTU_REQUEST_BYTES = 256;
 constexpr size_t MAX_RTU_CAPTURE_BYTES = 320;
+// Consecutive unanswered groups after which an all-silent pass is abandoned:
+// an offline inverter must not hold the bus for (groups x 800 ms) every poll.
+constexpr unsigned MAX_SILENT_GROUPS = 2;
 
 class MutexLock {
 public:
@@ -356,8 +360,10 @@ void ModbusEngine::pollInverter(InverterRuntime& rt, size_t idx) {
   std::vector<String> groups = subscribedGroups(idx);
 
   // 1) Collect only background items, subscribed groups and forced Read items.
+  // The poll filters read automation rules, so hold the state lock (no I/O).
   std::vector<Item*> due;
   std::vector<uint16_t> addrs;
+  StateLock collectLock;
   for (auto& it : rt.profile.items) {
     if (it.regs.empty() && it.parts.empty()) continue;
     bool forced = readPending &&
@@ -376,6 +382,7 @@ void ModbusEngine::pollInverter(InverterRuntime& rt, size_t idx) {
     for (const auto& p : it.parts)
       for (uint16_t a : p.regs) addrs.push_back(a);
   }
+  collectLock.unlock();
   if (addrs.empty()) {
     if (readPending && onRead) onRead(idx, readId, false, "no registers to read");
     return;
@@ -387,6 +394,7 @@ void ModbusEngine::pollInverter(InverterRuntime& rt, size_t idx) {
   // 2) Read contiguous groups and remember registers received in THIS pass.
   // A manual Read must never be acknowledged using stale cached registers.
   bool anyOk = false;
+  unsigned silent = 0;
   std::vector<uint16_t> fresh;
   size_t g = 0;
   while (g < addrs.size()) {
@@ -402,13 +410,16 @@ void ModbusEngine::pollInverter(InverterRuntime& rt, size_t idx) {
     if (readGroup(rt, start, count)) {
       anyOk = true;
       for (uint16_t a = start; a < start + count; a++) fresh.push_back(a);
+    } else if (!anyOk && ++silent >= MAX_SILENT_GROUPS) {
+      break;  // nothing answered this pass; retry on the next poll
     }
     g = e + 1;
     if (g < addrs.size()) delay(1);  // let a waiting TCP task acquire the bus
   }
-  rt.online = anyOk || (rt.hasResponse && (now - rt.lastOk) < OFFLINE_AFTER_MS);
-
   // 3) Decode only items whose registers were all refreshed successfully.
+  // Decoded values are read by automation and web handlers: lock, no I/O.
+  StateLock decodeLock;
+  rt.online = anyOk || (rt.hasResponse && (now - rt.lastOk) < OFFLINE_AFTER_MS);
   codec::RegReader rd = [&rt](uint16_t addr, uint16_t& out) {
     auto it = rt.regs.find(addr);
     if (it == rt.regs.end()) return false;
@@ -446,6 +457,7 @@ void ModbusEngine::pollInverter(InverterRuntime& rt, size_t idx) {
       }
     }
   }
+  decodeLock.unlock();
   if (!changed.empty() && onValues) onValues(idx, changed);
 
   if (readPending) {
@@ -467,6 +479,7 @@ void ModbusEngine::tick() {
   static uint32_t lastStats = 0;
   if (now - lastStats > 15000) {
     lastStats = now;
+    StateLock statsLock;
     for (size_t i = 0; i < _invs.size(); i++) {
       size_t valid = 0;
       for (const auto& it : _invs[i].profile.items)
@@ -615,6 +628,7 @@ bool ModbusEngine::writeItem(size_t idx, const String& key, JsonVariant value, S
     }
   }
   if (ok) {
+    StateLock lock;
     rt->lastOk = millis();
     rt->hasResponse = true;
     rt->online = true;
@@ -627,6 +641,7 @@ bool ModbusEngine::writeItem(size_t idx, const String& key, JsonVariant value, S
     };
     codec::decode(*it, rd);
     it->lastRead = millis();
+    lock.unlock();
     if (onValues) onValues(idx, {it->key});
   }
   return ok;

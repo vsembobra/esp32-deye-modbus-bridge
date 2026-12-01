@@ -6,18 +6,25 @@
 #include <ESPAsyncWebServer.h>
 #include <LittleFS.h>
 #include <WiFi.h>
+#include <memory>
 
 #include "Automation.h"
 #include "Devices.h"
 #include "GpioInputs.h"
 #include "GpioPins.h"
+#include "Jobs.h"
 #include "ModbusEngine.h"
 #include "Settings.h"
+#include "StateLock.h"
 
 namespace {
 
 AsyncWebServer server(80);
 AsyncWebSocket ws("/ws");
+uint32_t restartAt = 0;          // deferred reboot after saving the config
+uint32_t lastDeviceRefresh = 0;
+volatile bool deviceRefreshQueued = false;
+constexpr uint32_t DEVICE_REFRESH_MS = 60000;
 
 // Large JSON documents go to PSRAM.
 class PsramAllocator : public ArduinoJson::Allocator {
@@ -50,6 +57,41 @@ void sendOk(AsyncWebServerRequest* req) {
   req->send(res);
 }
 
+// Job ids come from the browser so it can wait for the WebSocket result
+// before the HTTP answer arrives. Fall back to a local id if absent.
+String jobId(const char* requested) {
+  static uint32_t counter = 0;
+  String id = requested ? requested : "";
+  bool valid = id.length() > 0 && id.length() <= 40;
+  for (size_t i = 0; valid && i < id.length(); i++) {
+    char c = id[i];
+    valid = isalnum((unsigned char)c) || c == '-' || c == '_';
+  }
+  return valid ? id : "srv-" + String(++counter);
+}
+
+// Answer 202 at once; the worker reports the outcome later.
+void queueJob(AsyncWebServerRequest* req, const String& id, jobs::Work work) {
+  if (!jobs::submit(id, std::move(work))) {
+    sendError(req, 503, "gateway busy, try again");
+    return;
+  }
+  JsonDocument doc;
+  doc["ok"] = true;
+  doc["queued"] = true;
+  doc["job"] = id;
+  AsyncResponseStream* res = req->beginResponseStream("application/json");
+  res->setCode(202);
+  serializeJson(doc, *res);
+  req->send(res);
+}
+
+void putJobResult(JsonObject out, const jobs::Result& result) {
+  out["success"] = result.ok;
+  if (!result.ok) out["error"] = result.error;
+  if (result.data.length()) out["data"] = serialized(result.data);
+}
+
 // ---------------------------------------------------------------------------
 // push over WebSocket
 // ---------------------------------------------------------------------------
@@ -58,6 +100,7 @@ void pushValues(size_t idx, const std::vector<String>& changed) {
   if (!ws.count()) return;
   InverterRuntime* rt = engine.inv(idx);
   if (!rt) return;
+  StateLock lock;
   JsonDocument doc;
   doc["t"] = "vals";
   doc["inv"] = idx;
@@ -74,6 +117,7 @@ void pushValues(size_t idx, const std::vector<String>& changed) {
       d[key] = it->value;
     }
   }
+  lock.unlock();
   String out;
   serializeJson(doc, out);
   ws.textAll(out);
@@ -107,6 +151,7 @@ void pushDevice(const Device& d) {
   doc["t"] = "dev";
   doc["id"] = d.id;
   doc["on"] = d.on;
+  doc["known"] = d.stateKnown;
   String out;
   serializeJson(doc, out);
   ws.textAll(out);
@@ -123,6 +168,18 @@ void pushInput(const GpioInput& input) {
   ws.textAll(out);
 }
 
+void pushJob(const String& id, const jobs::Result& result) {
+  if (!ws.count()) return;
+  JsonDocument doc;
+  doc["t"] = "job";
+  doc["job"] = id;
+  putJobResult(doc.as<JsonObject>(), result);
+  String out;
+  serializeJson(doc, out);
+  ws.textAll(out);
+}
+
+// Called by automation with StateLock held.
 void pushRule(size_t index, const Rule& rule) {
   JsonDocument doc;
   doc["t"] = "rule";
@@ -155,6 +212,7 @@ void handleState(AsyncWebServerRequest* req) {
                                         : WiFi.localIP().toString();
   doc["heap"] = ESP.getFreeHeap();
   JsonArray invs = doc["inverters"].to<JsonArray>();
+  StateLock lock;
   for (size_t i = 0; i < engine.count(); i++) {
     InverterRuntime* rt = engine.inv(i);
     JsonObject o = invs.add<JsonObject>();
@@ -166,6 +224,7 @@ void handleState(AsyncWebServerRequest* req) {
     o["online"] = rt->online;
     o["items"] = rt->profile.items.size();
   }
+  lock.unlock();
   AsyncResponseStream* res = req->beginResponseStream("application/json");
   serializeJson(doc, *res);
   req->send(res);
@@ -194,22 +253,17 @@ void handleProfileRecommendation(AsyncWebServerRequest* req, JsonVariant body) {
     return;
   }
   int addr = body["addr"].as<int>();
-  ProfileRecommendation recommendation;
-  String err;
-  if (!engine.recommendProfile(addr, recommendation, err)) {
-    sendError(req, 503, err);
-    return;
-  }
-  JsonDocument doc;
-  doc["ok"] = true;
-  doc["addr"] = addr;
-  doc["profile"] = recommendation.profile;
-  doc["variant"] = recommendation.variant;
-  doc["device_type"] = recommendation.deviceType;
-  auto* response = req->beginResponseStream("application/json");
-  response->addHeader("Cache-Control", "no-store");
-  serializeJson(doc, *response);
-  req->send(response);
+  queueJob(req, jobId(body["req"].as<const char*>()), [addr](jobs::Result& result) {
+    ProfileRecommendation recommendation;
+    if (!engine.recommendProfile(addr, recommendation, result.error)) return;
+    JsonDocument doc;
+    doc["addr"] = addr;
+    doc["profile"] = recommendation.profile;
+    doc["variant"] = recommendation.variant;
+    doc["device_type"] = recommendation.deviceType;
+    serializeJson(doc, result.data);
+    result.ok = true;
+  });
 }
 
 void handleWifiScan(AsyncWebServerRequest* req) {
@@ -266,8 +320,9 @@ void handlePostConfig(AsyncWebServerRequest* req, JsonVariant body) {
   }
   sendOk(req);
   // Wi-Fi / RS485 / inverter topology all change at boot — keep it simple.
-  delay(300);
-  ESP.restart();
+  // Reboot from the main loop so this response is delivered first.
+  restartAt = millis() + 700;
+  if (!restartAt) restartAt = 1;
 }
 
 void handleGetItems(AsyncWebServerRequest* req) {
@@ -278,6 +333,7 @@ void handleGetItems(AsyncWebServerRequest* req) {
     return;
   }
   JsonDocument doc(&psramAllocator);
+  StateLock lock;  // item values change while the modbus task decodes
   doc["ok"] = true;
   doc["profile"] = rt->profile.name.length() ? rt->profile.name : rt->cfg.profile;
   doc["requested_profile"] = rt->cfg.profile;
@@ -338,23 +394,31 @@ void handleGetItems(AsyncWebServerRequest* req) {
       else o["value"] = it.value;
     }
   }
-  // Large payload: serialize into a LittleFS file and serve it as a file
-  // response (chunked, TCP-acked). Streaming serializeJson() directly into
-  // AsyncResponseStream trips the task watchdog on slow clients, and a big
-  // String-based AsyncBasicResponse was observed to arrive truncated.
-  String path = String("/items") + (unsigned)idx + ".json";
-  size_t bytes = measureJson(doc);
-  File f = LittleFS.open(path, "w");
-  if (!f) {
-    sendError(req, 500, "fs write failed");
+  lock.unlock();
+  // Large payload (100+ KB for 3-phase maps): serialize once into PSRAM and
+  // let the server pull it in TCP-sized chunks. Streaming serializeJson()
+  // into AsyncResponseStream buffers everything in internal RAM, and a file
+  // copy wore flash and raced between concurrent requests.
+  const size_t bytes = measureJson(doc);
+  char* raw = static_cast<char*>(ps_malloc(bytes + 1));
+  if (!raw) raw = static_cast<char*>(malloc(bytes + 1));
+  if (!raw) {
+    sendError(req, 503, "out of memory");
     return;
   }
-  serializeJson(doc, f);
-  f.close();
+  std::shared_ptr<char> buffer(raw, free);
+  serializeJson(doc, buffer.get(), bytes + 1);
   doc.clear();
   Serial.printf("[web] /api/items inv=%u: %u bytes, heap=%u\n", (unsigned)idx,
                 (unsigned)bytes, (unsigned)ESP.getFreeHeap());
-  AsyncWebServerResponse* res = req->beginResponse(LittleFS, path, "application/json");
+  AsyncWebServerResponse* res = req->beginResponse(
+      "application/json", bytes,
+      [buffer, bytes](uint8_t* out, size_t maxLen, size_t index) -> size_t {
+        if (index >= bytes) return 0;
+        const size_t n = std::min(maxLen, bytes - index);
+        memcpy(out, buffer.get() + index, n);
+        return n;
+      });
   res->addHeader("Cache-Control", "no-cache");
   req->send(res);
 }
@@ -396,17 +460,22 @@ void handleWrite(AsyncWebServerRequest* req, JsonVariant body) {
     sendError(req, 400, "need {inv, key, value}");
     return;
   }
-  String err;
-  bool ok = engine.writeItem(idx, key, body["value"], err);
-  pushAck(ok, key, ok ? "written and verified" : err);
-  if (ok) {
-    // show the new value immediately, not after the item's next poll interval
-    pushValues(idx, {key});
-    sendOk(req);
-  } else sendError(req, 400, err);
+  if (!engine.inv(idx)) {
+    sendError(req, 404, "unknown inverter");
+    return;
+  }
+  // The request body is freed after this handler: keep a private copy.
+  auto value = std::make_shared<JsonDocument>();
+  value->set(body["value"]);
+  String itemKey = key;
+  queueJob(req, jobId(body["req"].as<const char*>()), [idx, itemKey, value](jobs::Result& result) {
+    result.ok = engine.writeItem(idx, itemKey, value->as<JsonVariant>(), result.error);
+    pushAck(result.ok, itemKey, result.ok ? "written and verified" : result.error);
+  });
 }
 
 void devicesToJson(JsonArray out) {
+  StateLock lock;
   for (const auto& d : devices.list) {
     JsonObject o = out.add<JsonObject>();
     o["id"] = d.id;
@@ -414,13 +483,27 @@ void devicesToJson(JsonArray out) {
     o["type"] = d.type;
     if (d.host.length()) o["host"] = d.host;
     if (d.pin >= 0) o["pin"] = d.pin;
+    if (d.type == "gpio") o["boot"] = d.boot;
     o["on"] = d.on;
     o["known"] = d.stateKnown;
   }
 }
 
+// Network relay states are read in the background, never in a web handler:
+// one unreachable relay used to block async_tcp long enough to reboot.
+void queueDeviceRefresh() {
+  if (deviceRefreshQueued) return;
+  deviceRefreshQueued = true;
+  lastDeviceRefresh = millis();
+  if (!jobs::submit("", [](jobs::Result&) {
+        devices.refreshStates();
+        deviceRefreshQueued = false;
+      }))
+    deviceRefreshQueued = false;
+}
+
 void handleGetDevices(AsyncWebServerRequest* req) {
-  for (auto& d : devices.list) devices.queryState(d);
+  queueDeviceRefresh();  // fresh states arrive as "dev" WebSocket messages
   JsonDocument doc;
   doc["ok"] = true;
   devicesToJson(doc["devices"].to<JsonArray>());
@@ -439,6 +522,7 @@ void handlePostDevices(AsyncWebServerRequest* req, JsonVariant body) {
     sendError(req, 400, "too many devices (maximum 32)");
     return;
   }
+  StateLock lock;
   std::vector<Device> next;
   for (JsonObject jd : arr) {
     Device d;
@@ -447,6 +531,11 @@ void handlePostDevices(AsyncWebServerRequest* req, JsonVariant body) {
     d.type = jd["type"] | "";
     d.host = jd["host"] | "";
     d.pin = d.type == "gpio" ? jd["pin"] | -1 : -1;
+    d.boot = jd["boot"] | "off";
+    if (d.boot != "off" && d.boot != "last") {
+      sendError(req, 400, "boot must be off or last");
+      return;
+    }
     if (!d.id.length() || d.id.length() > 60 || d.name.length() > 60 ||
         (d.type != "tasmota" && d.type != "shelly" && d.type != "gpio")) {
       sendError(req, 400, "each device needs a valid id, name and type");
@@ -509,25 +598,31 @@ void handlePostDevices(AsyncWebServerRequest* req, JsonVariant body) {
     if (!stillUsed && usableGpioPin(old.pin, settings.rs485.tx,
                                     settings.rs485.rx, settings.rs485.de)) pinMode(old.pin, INPUT);
   }
-  devices.begin();  // configure new GPIO outputs immediately, without a reboot
+  devices.configureOutputs();  // new GPIO outputs work at once, no reboot
+  lock.unlock();
   sendOk(req);
 }
 
 void handleDeviceToggle(AsyncWebServerRequest* req, JsonVariant body) {
-  String err;
   const char* id = body["id"];
   if (!id || body["on"].isNull()) {
     sendError(req, 400, "need {id, on}");
     return;
   }
-  if (devices.setState(id, body["on"].as<bool>(), err)) sendOk(req);
-  else sendError(req, 400, err);
+  String deviceId = id;
+  bool on = body["on"].as<bool>();
+  queueJob(req, jobId(body["req"].as<const char*>()), [deviceId, on](jobs::Result& result) {
+    result.ok = devices.setState(deviceId, on, result.error);
+  });
 }
 
 void handleGetInputs(AsyncWebServerRequest* req) {
   JsonDocument doc;
   doc["ok"] = true;
-  inputs.toJson(doc["inputs"].to<JsonArray>());
+  {
+    StateLock lock;
+    inputs.toJson(doc["inputs"].to<JsonArray>());
+  }
   AsyncResponseStream* res = req->beginResponseStream("application/json");
   serializeJson(doc, *res);
   req->send(res);
@@ -540,6 +635,7 @@ void handlePostInputs(AsyncWebServerRequest* req, JsonVariant body) {
     sendError(req, 400, "need {inputs:[...]}");
     return;
   }
+  StateLock lock;
   for (const auto& old : inputs.list) {
     bool present = false;
     for (JsonObject input : arr) {
@@ -554,6 +650,7 @@ void handlePostInputs(AsyncWebServerRequest* req, JsonVariant body) {
     sendError(req, 400, err);
     return;
   }
+  lock.unlock();
   sendOk(req);
 }
 
@@ -662,6 +759,7 @@ void webapi::begin() {
   engine.shouldPoll = pollInBackground;
   engine.fastPoll = [](size_t idx, const Item& item) { return automation.pollsWrite(idx, item.key); };
   engine.onRead = pushRead;
+  jobs::onDone = pushJob;
   devices.onChange = pushDevice;
   inputs.onChange = pushInput;
   automation.onRule = pushRule;
@@ -670,13 +768,32 @@ void webapi::begin() {
   server.addHandler(&ws);
 
   server.on("/api/rs485test", HTTP_GET, [](AsyncWebServerRequest* req) {
-    String report;
-    bool echo = engine.loopTest(report);
+    const char* requested = req->hasParam("req") ? req->getParam("req")->value().c_str() : nullptr;
+    queueJob(req, jobId(requested), [](jobs::Result& result) {
+      String report;
+      bool echo = engine.loopTest(report);
+      JsonDocument doc;
+      doc["echo"] = echo;
+      doc["report"] = report;
+      serializeJson(doc, result.data);
+      result.ok = true;  // the test ran; "echo" carries its outcome
+    });
+  });
+  server.on("/api/job", HTTP_GET, [](AsyncWebServerRequest* req) {
+    String id = req->hasParam("id") ? req->getParam("id")->value() : "";
+    jobs::Result result;
+    jobs::Status status = jobs::status(id, result);
+    if (status == jobs::Status::Unknown) {
+      sendError(req, 404, "unknown or expired job");
+      return;
+    }
     JsonDocument doc;
     doc["ok"] = true;
-    doc["echo"] = echo;
-    doc["report"] = report;
+    doc["job"] = id;
+    doc["done"] = status == jobs::Status::Done;
+    if (status == jobs::Status::Done) putJobResult(doc.as<JsonObject>(), result);
     AsyncResponseStream* res = req->beginResponseStream("application/json");
+    res->addHeader("Cache-Control", "no-store");
     serializeJson(doc, *res);
     req->send(res);
   });
@@ -751,4 +868,11 @@ void webapi::begin() {
 
 void webapi::loop() {
   ws.cleanupClients();
+  const uint32_t now = millis();
+  if (restartAt && (int32_t)(now - restartAt) >= 0) {
+    Serial.println("[web] restarting after configuration change");
+    delay(100);
+    ESP.restart();
+  }
+  if (now - lastDeviceRefresh >= DEVICE_REFRESH_MS) queueDeviceRefresh();
 }

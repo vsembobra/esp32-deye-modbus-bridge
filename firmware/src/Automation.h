@@ -34,6 +34,12 @@ struct Action {
 struct Rule {
   String name;
   bool enabled = true;
+  // A saved rule that no longer validates (missing device, changed profile...)
+  // is kept verbatim and never runs. It is retried periodically and is shown
+  // in the UI with its error instead of silently disappearing.
+  bool broken = false;
+  String brokenError;
+  String brokenJson;
   bool anyOf = false;
   std::vector<Condition> when;
   Action then;                 // legacy rules
@@ -67,13 +73,19 @@ struct Rule {
   }
 };
 
+// Thread safety: every public method takes StateLock itself. tick() releases
+// it while actions talk to relays or the inverter.
 class Automation {
 public:
   bool begin() { return load(); }
+  // Loads rules one by one. Never rewrites the file: invalid rules are kept
+  // as disabled "broken" entries so a later save cannot erase them.
   bool load();
   bool save() const;
+  // User replacement. New rules must validate; rules that the UI received as
+  // broken (they carry "error") may be stored again unchanged.
   bool applyJson(JsonArray in, String& err);
-  void toJson(JsonArray out) const;
+  void toJson(JsonArray out, bool runtime = true) const;
   void tick();
   bool preview(size_t inv, const String& source, Value& result, String& err) const;
   bool usesDevice(const String& id) const;
@@ -84,8 +96,9 @@ public:
   std::function<void(size_t index, const Rule&)> onRule;
 
 private:
-  bool _loadPending = false;
-  uint32_t _lastLoadRetry = 0;
+  void revalidateBroken(uint32_t now);
+  uint32_t _generation = 0;    // bumped whenever `rules` is replaced
+  uint32_t _lastRevalidate = 0;
   size_t _restoreCursor = 0;
 };
 

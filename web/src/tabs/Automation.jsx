@@ -12,6 +12,7 @@ function DeviceRow({ d, onToggle, onDelete }) {
         {d.name}
         <div class="hint">
           {d.type}{d.host ? ` · ${d.host}` : ''}{d.pin >= 0 ? ` · GPIO${d.pin}` : ''}
+          {d.type === 'gpio' ? ` · at boot: ${d.boot === 'last' ? 'last state' : 'off'}` : ''}
         </div>
       </div>
       <span class="ctrl">
@@ -26,7 +27,7 @@ function DeviceRow({ d, onToggle, onDelete }) {
 }
 
 function DeviceEditor() {
-  const blank = { id: '', name: '', type: 'tasmota', host: '', pin: '' };
+  const blank = { id: '', name: '', type: 'tasmota', host: '', pin: '', boot: 'off' };
   const [form, setForm] = useState(blank);
 
   async function add() {
@@ -34,7 +35,7 @@ function DeviceEditor() {
     const device = {
       id: form.id.trim(), name: form.name.trim() || form.id.trim(), type: form.type,
       ...(form.type === 'gpio'
-        ? { pin: parseInt(form.pin, 10) }
+        ? { pin: parseInt(form.pin, 10), boot: form.boot }
         : { host: form.host.trim() }),
     };
     try {
@@ -69,8 +70,15 @@ function DeviceEditor() {
           <option value="gpio">On-board GPIO output</option>
         </select>
         {form.type === 'gpio' ? (
-          <input placeholder="GPIO pin" type="number" value={form.pin}
-            onInput={(e) => setForm({ ...form, pin: e.target.value })} />
+          <>
+            <input placeholder="GPIO pin" type="number" value={form.pin}
+              onInput={(e) => setForm({ ...form, pin: e.target.value })} />
+            <select value={form.boot} title="Output level after a reboot or power loss"
+              onChange={(e) => setForm({ ...form, boot: e.target.value })}>
+              <option value="off">At boot: off (safe)</option>
+              <option value="last">At boot: restore last state</option>
+            </select>
+          </>
         ) : (
           <input placeholder="IP address" value={form.host}
             onInput={(e) => setForm({ ...form, host: e.target.value })} />
@@ -162,7 +170,9 @@ function actionText(action) {
 
 function RuleRow({ rule, index, itemsByKey }) {
   let description;
-  if (rule.expression) {
+  if (rule.error) {
+    description = rule.expression || rule.name;
+  } else if (rule.expression) {
     description = rule.expression;
   } else {
     const conditions = rule.when?.all || rule.when?.any || [];
@@ -170,7 +180,7 @@ function RuleRow({ rule, index, itemsByKey }) {
     description = `${mode}: ${conditions.map((c) =>
       `${itemsByKey[c.key]?.name || c.key} ${c.op} ${JSON.stringify(c.value)}`).join('; ')}`;
   }
-  const actions = rule.expression
+  const actions = rule.error ? [] : rule.expression
     ? [...(rule.on_true || []).map((a) => `TRUE: ${actionText(a)}`),
        ...(rule.on_false || []).map((a) => `FALSE: ${actionText(a)}`)]
     : [actionText(rule.then)];
@@ -218,6 +228,12 @@ function RuleRow({ rule, index, itemsByKey }) {
         {actions.join(' · ')}
       </div>
       {rule.last_error && <div class="rule-error">{rule.last_error}</div>}
+      {rule.error && (
+        <div class="rule-error">
+          Not running: {rule.error}. The rule is kept and is checked again every 10 s
+          (for example after adding a missing relay). Delete it if it is no longer needed.
+        </div>
+      )}
     </div>
   );
 }

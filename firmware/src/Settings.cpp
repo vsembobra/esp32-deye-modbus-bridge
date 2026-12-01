@@ -1,5 +1,6 @@
 #include "Settings.h"
 #include <LittleFS.h>
+#include "FsUtil.h"
 
 Settings settings;
 
@@ -83,11 +84,7 @@ void Settings::toJson(JsonObject out) const {
 bool Settings::save() const {
   JsonDocument doc;
   toJson(doc.to<JsonObject>());
-  File f = LittleFS.open(CONFIG_PATH, "w");
-  if (!f) return false;
-  serializeJson(doc, f);
-  f.close();
-  return true;
+  return saveJsonAtomic(CONFIG_PATH, doc);
 }
 
 bool Settings::applyJson(JsonObject in, String& err) {

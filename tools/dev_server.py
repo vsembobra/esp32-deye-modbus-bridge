@@ -133,8 +133,9 @@ class H(BaseHTTPRequestHandler):
         try: body = json.loads(self.rfile.read(n) or b"{}")
         except Exception: body = {}
         if path == "/api/profile-recommendation":
-            return self._json({"ok": True, "addr": body.get("addr"),
-                               "profile": "deye_p3", "variant": 1, "device_type": 6})
+            # Real firmware answers 202 and finishes the job on its worker task.
+            return self._json({"ok": True, "done": True, "success": True, "data": {
+                "addr": body.get("addr"), "profile": "deye_p3", "variant": 1, "device_type": 6}})
         if path == "/api/config":
             CONFIG = body
             return self._json({"ok": True})
@@ -161,7 +162,7 @@ class H(BaseHTTPRequestHandler):
         if path == "/api/device":
             for device in DEVICES:
                 if device["id"] == body.get("id"): device["on"] = body.get("on", False)
-            return self._json({"ok": True})
+            return self._json({"ok": True, "done": True, "success": True})
         if path == "/api/automation":
             RULES = [{**r, "state": r.get("state", "UNKNOWN"),
                       "gpio_level": r.get("gpio_level", False),
@@ -179,7 +180,7 @@ class H(BaseHTTPRequestHandler):
                         it.pop("value", None)
                     else: it["value"] = value
             print(f"mock write: {key} = {value!r}")
-            return self._json({"ok": True})
+            return self._json({"ok": True, "done": True, "success": True})
         if path == "/api/log":
             print("UI:", body.get("msg"))
             return self._json({"ok": True})

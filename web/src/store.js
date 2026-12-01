@@ -61,10 +61,7 @@ export async function scanWifi(start = false) {
 }
 
 export async function recommendProfile(addr) {
-  return req('/api/profile-recommendation', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ addr }),
-  });
+  return runJob('/api/profile-recommendation', { addr });
 }
 
 export async function loadConfig() {
@@ -101,11 +98,7 @@ export async function loadRules() {
 }
 
 export async function writeItem(inv, key, value) {
-  await req('/api/write', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ inv, key, value }),
-  });
+  await runJob('/api/write', { inv, key, value });
 }
 
 export async function unlock(password) {
@@ -143,11 +136,7 @@ export async function previewExpression(inv, expression) {
 }
 
 export async function toggleDevice(id, on) {
-  await req('/api/device', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ id, on }),
-  });
+  await runJob('/api/device', { id, on });
 }
 
 export async function saveRules(list) {
@@ -175,6 +164,65 @@ export const wsConnected = signal(false);
 let socket = null;
 let subscription = { inv: 0, groups: [] };
 const readWaiters = new Map();
+const jobWaiters = new Map();
+const finishedJobs = new Map();  // results that arrived before their waiter
+
+function newId() {
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+}
+
+function settleJob(id, msg) {
+  const waiter = jobWaiters.get(id);
+  if (!waiter) {
+    finishedJobs.set(id, msg);
+    if (finishedJobs.size > 32) finishedJobs.delete(finishedJobs.keys().next().value);
+    return;
+  }
+  jobWaiters.delete(id);
+  clearTimeout(waiter.timer);
+  clearInterval(waiter.poll);
+  if (msg.success) waiter.resolve(msg.data);
+  else waiter.reject(new Error(msg.error || 'Operation failed'));
+}
+
+// Slow operations (inverter writes, relay commands, RS485 probes) run on the
+// gateway's background worker. POST returns at once with a job id; the
+// result arrives over WebSocket, with HTTP polling as a fallback.
+export async function runJob(path, body, timeoutMs = 45000) {
+  const id = newId();
+  const result = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => settleJob(id, { success: false, error: 'Timed out' }),
+      timeoutMs);
+    // Polling also covers a WebSocket message lost during a reconnect.
+    const poll = setInterval(async () => {
+      try {
+        const state = await req(`/api/job?id=${encodeURIComponent(id)}`);
+        if (state.done) settleJob(id, state);
+      } catch { /* not queued yet or a transient network error */ }
+    }, 1500);
+    jobWaiters.set(id, { resolve, reject, timer, poll });
+  });
+  try {
+    const ack = await req(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...body, req: id }),
+    });
+    // The local mock server completes jobs synchronously.
+    if (ack.done) settleJob(id, ack);
+    else if (finishedJobs.has(id)) {
+      const early = finishedJobs.get(id);
+      finishedJobs.delete(id);
+      settleJob(id, early);
+    }
+  } catch (e) {
+    const waiter = jobWaiters.get(id);
+    if (waiter) { clearTimeout(waiter.timer); clearInterval(waiter.poll); }
+    jobWaiters.delete(id);
+    throw e;
+  }
+  return result;
+}
 
 function sendSubscription() {
   if (socket?.readyState !== WebSocket.OPEN) return;
@@ -196,7 +244,7 @@ function finishRead(msg) {
 }
 
 export async function requestRead(inv, keys) {
-  const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  const id = newId();
   let resolveRead;
   let rejectRead;
   const result = new Promise((resolve, reject) => {
@@ -253,11 +301,13 @@ export function connectWs() {
       values.value = next;
     } else if (msg.t === 'read') {
       finishRead(msg);
+    } else if (msg.t === 'job') {
+      settleJob(msg.job, msg);
     } else if (msg.t === 'ack') {
       toast(msg.ok ? `${msg.key}: written` : `${msg.key}: ${msg.msg}`, msg.ok);
     } else if (msg.t === 'dev') {
       devices.value = devices.value.map((d) =>
-        d.id === msg.id ? { ...d, on: msg.on, known: true } : d,
+        d.id === msg.id ? { ...d, on: msg.on, known: msg.known !== false } : d,
       );
     } else if (msg.t === 'input') {
       inputs.value = inputs.value.map((input) =>
