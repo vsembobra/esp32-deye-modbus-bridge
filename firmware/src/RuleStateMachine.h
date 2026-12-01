@@ -7,6 +7,8 @@ enum class RuleSample : int8_t { Unknown = -1, False = 0, True = 1 };
 enum class RuleAction : uint8_t { None, OnTrue, OnFalse };
 enum class RulePhase : uint8_t {
   Baseline, Unknown, Idle, Active, PendingTrue, PendingFalse, Cooldown,
+  Retry,          // state mode: the last apply failed, waiting for backoff
+  WaitingTarget,  // state mode: actions need the inverter, which is offline
 };
 
 struct RuleTiming {

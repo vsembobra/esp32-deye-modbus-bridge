@@ -528,36 +528,43 @@ try {
     }
   }
 
-  async function gpioRecoveryStatusCheck() {
+  async function keepStateStatusCheck() {
     const initial = (await fetch(`http://127.0.0.1:${port}/api/automation`).then(r=>r.json())).rules;
-    const pending = {...initial[0], expression:'gpio_4', gpio_level:true,
-      restore_pending:true, state:'FALSE',phase:'IDLE',confirmed_state:'FALSE'};
+    const waiting = {...initial[0], expression:'gpio_4', mode:'state',
+      state:'TRUE', phase:'WAITING_FOR_INVERTER', confirmed_state:'TRUE'};
     const save = rules => fetch(`http://127.0.0.1:${port}/api/automation`, {method:'POST',
       headers:{'Content-Type':'application/json'},body:JSON.stringify({rules})});
-    await save([pending]);
+    await save([waiting]);
     const injected = await cdp.call('Page.addScriptToEvaluateOnNewDocument', {source:`
       window.WebSocket = class {
         static OPEN = 1;
         constructor() { this.readyState=1; window.__statusSocket=this;
           setTimeout(()=>this.onopen?.(),0); }
         send() {}
+        close() {}
       };`});
+    const read = async () => (await cdp.call('Runtime.evaluate', {returnByValue:true,
+      expression:`JSON.stringify({phase: document.querySelector('.rule-phase')?.textContent,
+        mode: document.querySelector('.mode-badge')?.textContent})`})).result.value;
     try {
-      await cdp.call('Page.navigate', {url:`http://127.0.0.1:${port}/#auto`});
-      await sleep(1000);
-      let result = await cdp.call('Runtime.evaluate', {
-        expression:`document.querySelector('.gpio-level-status')?.textContent`, returnByValue:true});
-      if (!result.result.value?.includes('Waiting to apply'))
-        throw new Error('GPIO pending recovery status is missing from REST-loaded rules');
+      // A query string forces a real reload: a hash-only change would keep the
+      // previous page state and skip the injected WebSocket stub.
+      await cdp.call('Page.navigate', {url:`http://127.0.0.1:${port}/?keep-state#auto`});
+      let result;
+      for (let attempt = 0; attempt < 20; attempt++) {
+        await sleep(150);
+        result = JSON.parse(await read());
+        if (result.phase) break;
+      }
+      if (!result.phase?.includes('Waiting for the inverter') || result.mode !== 'keep state')
+        throw new Error(`keep-state status missing from REST-loaded rules: ${JSON.stringify(result)}`);
       await cdp.call('Runtime.evaluate', {expression:`window.__statusSocket.onmessage({data:JSON.stringify({
-        t:'rule',index:0,state:'FALSE',phase:'IDLE',confirmed_state:'FALSE',gpio_level:true,
-        restore_pending:false,last_error:''})})`});
+        t:'rule',index:0,state:'TRUE',phase:'ACTIVE',confirmed_state:'TRUE',last_error:''})})`});
       await sleep(100);
-      result = await cdp.call('Runtime.evaluate', {
-        expression:`document.querySelector('.gpio-level-status')?.textContent`, returnByValue:true});
-      if (!result.result.value?.includes('recover after reconnection') || result.result.value.includes('Waiting'))
-        throw new Error('WebSocket completion did not clear pending GPIO recovery status');
-      console.log('gpio-recovery-status', result.result.value);
+      result = JSON.parse(await read());
+      if (!result.phase?.includes('TRUE state applied'))
+        throw new Error(`WebSocket update did not refresh the rule phase: ${JSON.stringify(result)}`);
+      console.log('keep-state-status', result.phase);
     } finally {
       await cdp.call('Page.removeScriptToEvaluateOnNewDocument', {identifier:injected.identifier});
       await save(initial);
@@ -571,7 +578,7 @@ try {
   await settingsCheck();
   await inverterCheck();
   await automationCheck();
-  await gpioRecoveryStatusCheck();
+  await keepStateStatusCheck();
   await view('desktop', 1200, 900, false);
   }
   await cdp.call('Browser.close');

@@ -139,15 +139,17 @@ export async function toggleDevice(id, on) {
   await runJob('/api/device', { id, on });
 }
 
+// Returns non-fatal warnings, e.g. two rules driving the same parameter.
 export async function saveRules(list) {
-  await req('/api/automation', {
+  const result = await req('/api/automation', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ rules: list }),
   });
-  // Eligibility and pending recovery are derived by the firmware. Read the
-  // normalized state after saving, even if its first WS update arrived early.
+  // Modes and runtime state are derived by the firmware. Read the normalized
+  // rules after saving, even if their first WS update arrived early.
   await loadRules();
+  return result.warnings || [];
 }
 
 export async function saveConfig(cfg) {
@@ -324,8 +326,7 @@ export function connectWs() {
               confirmed_state: msg.confirmed_state,
               last_run_s: msg.last_run_s,
               last_error: msg.last_error || undefined,
-              gpio_level: Boolean(msg.gpio_level),
-              restore_pending: Boolean(msg.restore_pending),
+              failures: msg.failures || 0,
             }
           : rule,
       );

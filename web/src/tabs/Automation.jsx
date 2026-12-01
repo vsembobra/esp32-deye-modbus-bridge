@@ -168,6 +168,43 @@ function actionText(action) {
     : `${action.id} → ${action.on ? 'ON' : 'OFF'}`;
 }
 
+const PHASES = {
+  BASELINE: 'Waiting for the first reading',
+  WAITING_FOR_DATA: 'No data — keeping the last state',
+  IDLE: 'FALSE state applied',
+  ACTIVE: 'TRUE state applied',
+  PENDING_TRUE: 'Becoming TRUE',
+  PENDING_FALSE: 'Becoming FALSE',
+  COOLDOWN: 'Cooldown before the next run',
+  RETRY: 'Action failed — retrying',
+  WAITING_FOR_INVERTER: 'Waiting for the inverter link',
+  DISABLED: 'Disabled',
+  INVALID: 'Invalid',
+};
+
+function phaseText(rule) {
+  let text = PHASES[rule.phase] || rule.phase.replace(/_/g, ' ');
+  if (rule.mode !== 'state') {
+    if (rule.phase === 'IDLE') text = 'FALSE';
+    if (rule.phase === 'ACTIVE') text = 'TRUE';
+  }
+  if (rule.remaining_s > 0) text += ` · ${rule.remaining_s} s left`;
+  if (rule.failures > 1) text += ` · ${rule.failures} failed attempts`;
+  return text;
+}
+
+async function saveRulesWithFeedback(next, okText) {
+  try {
+    const warnings = await saveRules(next);
+    for (const warning of warnings) toast(`Warning: ${warning}`, false);
+    if (okText) toast(okText);
+    return true;
+  } catch (e) {
+    toast(e.message, false);
+    return false;
+  }
+}
+
 function RuleRow({ rule, index, itemsByKey }) {
   let description;
   if (rule.error) {
@@ -186,14 +223,20 @@ function RuleRow({ rule, index, itemsByKey }) {
     : [actionText(rule.then)];
 
   async function change(next) {
-    try { await saveRules(next); }
-    catch (e) { toast(e.message, false); }
+    await saveRulesWithFeedback(next);
   }
 
   return (
     <div class="rule-row">
       <div class="rule-head">
         <strong>{rule.name}</strong>
+        {!rule.error && (
+          <span class="mode-badge" title={rule.mode === 'state'
+            ? 'Keeps the state: re-applied after boot, reconnection, errors and every 5 min'
+            : 'Runs once per confirmed change'}>
+            {rule.mode === 'state' ? 'keep state' : 'on change'}
+          </span>
+        )}
         <span class={`state-badge ${(rule.state || 'UNKNOWN').toLowerCase()}`}>
           {rule.state || 'UNKNOWN'}
         </span>
@@ -206,19 +249,8 @@ function RuleRow({ rule, index, itemsByKey }) {
         <button class="danger" onClick={() => change(rules.value.filter((_, i) => i !== index))}>✕</button>
       </div>
       <code class="rule-expression">{description}</code>
-      {rule.gpio_level && (
-        <div class="hint gpio-level-status">
-          {rule.restore_pending && rule.enabled !== false
-            ? 'Waiting to apply the current GPIO state to the inverter'
-            : 'GPIO level control — inverter settings recover after reconnection'}
-        </div>
-      )}
-      {rule.phase && (
-        <div class="rule-phase">
-          {rule.phase.replace(/_/g, ' ')}
-          {rule.remaining_s > 0 ? ` · ${rule.remaining_s} s left` : ''}
-          {rule.confirmed_state ? ` · confirmed ${rule.confirmed_state}` : ''}
-        </div>
+      {rule.phase && !rule.error && (
+        <div class={`rule-phase phase-${rule.phase.toLowerCase()}`}>{phaseText(rule)}</div>
       )}
       <div class="hint">
         {rule.hold_s ? `TRUE hold ${rule.hold_s} s · ` : ''}
@@ -304,8 +336,8 @@ function ActionEditor({ action, writableItems, onChange, onReplace, onDelete }) 
 const blankAction = () => ({ type: 'device', id: '', on: true });
 
 function RuleEditor() {
-  const blank = { name: '', expression: '', hold: '', release: '', cooldown: '', from: '', to: '',
-    onTrue: [blankAction()], onFalse: [] };
+  const blank = { name: '', mode: 'state', expression: '', hold: '', release: '', cooldown: '',
+    from: '', to: '', onTrue: [blankAction()], onFalse: [] };
   const [form, setForm] = useState(blank);
   const [preview, setPreview] = useState(null);
   const [cursor, setCursor] = useState(0);
@@ -423,19 +455,20 @@ function RuleEditor() {
     if (preview?.state === 'ERROR') return toast(preview.error, false);
     const rule = {
       name: form.name.trim() || form.expression,
-      enabled: true, inv: currentInv.value, expression: form.expression.trim(),
+      enabled: true, mode: form.mode, expression: form.expression.trim(),
       on_true: form.onTrue, on_false: form.onFalse,
       ...(parseInt(form.hold, 10) > 0 ? { hold_s: parseInt(form.hold, 10) } : {}),
       ...(parseInt(form.release, 10) > 0 ? { release_s: parseInt(form.release, 10) } : {}),
       ...(parseInt(form.cooldown, 10) > 0 ? { cooldown_s: parseInt(form.cooldown, 10) } : {}),
       ...(form.from && form.to ? { window: { from: form.from, to: form.to } } : {}),
     };
-    try {
-      await saveRules([...rules.value, rule]);
+    const saved = await saveRulesWithFeedback([...rules.value, rule], form.mode === 'state'
+      ? 'Rule saved. The current state is applied as soon as it is confirmed.'
+      : 'Rule saved. No action runs on the initial reading.');
+    if (saved) {
       setForm(blank);
       setPreview(null);
-      toast('Rule saved. No action runs on the initial reading.');
-    } catch (e) { toast(e.message, false); }
+    }
   }
 
   return (
@@ -455,6 +488,22 @@ function RuleEditor() {
       )}
       <input class="rule-name" placeholder="Name (optional)" value={form.name}
         onInput={(e) => setForm({ ...form, name: e.target.value })} />
+      <div class="mode-select">
+        <label class="chk">
+          <input type="radio" name="rule-mode" checked={form.mode === 'state'}
+            onChange={() => setForm({ ...form, mode: 'state' })} />
+          <span><strong>Keep state</strong> (recommended) — while the condition is TRUE the
+            TRUE actions describe the desired state, otherwise the FALSE actions. Applied after
+            boot, after the inverter reconnects, after errors (retry 5 s → 15 s → 1 min → 5 min)
+            and every 5 minutes.</span>
+        </label>
+        <label class="chk">
+          <input type="radio" name="rule-mode" checked={form.mode === 'event'}
+            onChange={() => setForm({ ...form, mode: 'event' })} />
+          <span><strong>On change only</strong> — actions run once when the condition changes;
+            the state at boot is only remembered; failed actions are not retried.</span>
+        </label>
+      </div>
       <div class="expression-wrap">
         <textarea ref={editor} class="expression-input" rows="3" spellcheck={false}
           placeholder="battery_sensor < 30 && (!grid_binary_sensor || gpio_4)"
@@ -543,12 +592,12 @@ function RuleEditor() {
         <button class="save" onClick={add}>Save rule</button>
       </div>
       <div class="hint">
-        Actions run only after confirmed state changes. TRUE/FALSE holds reject flapping;
-        cooldown postpones the next run and keeps only the latest state. An unconfirmed TRUE
-        never triggers on_false. Multiple actions stop at the first error.
-        {' '}GPIO-only conditions with inverter writes also apply the current level after startup
-        and reconnection. Recovery retries inverter writes after at least 5 seconds and respects
-        longer cooldowns; relay actions are not repeated.
+        TRUE/FALSE holds require the condition to stay stable before it counts, so short
+        spikes are ignored. Cooldown is the minimum pause between action runs. Outside the
+        time window the condition is FALSE; without a synchronized clock it is UNKNOWN.
+        UNKNOWN (no fresh data) never runs actions and keeps the last applied state.
+        Values older than three poll intervals (at least 30 s) count as UNKNOWN.
+        Multiple actions run in order and stop at the first error.
       </div>
     </div>
   );

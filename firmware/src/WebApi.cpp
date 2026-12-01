@@ -181,19 +181,18 @@ void pushJob(const String& id, const jobs::Result& result) {
 
 // Called by automation with StateLock held.
 void pushRule(size_t index, const Rule& rule) {
+  const uint32_t now = millis();
+  auto name = [](int state) { return state > 0 ? "TRUE" : state == 0 ? "FALSE" : "UNKNOWN"; };
   JsonDocument doc;
   doc["t"] = "rule";
   doc["index"] = index;
-  doc["state"] = rule.state > 0 ? "TRUE" : rule.state == 0 ? "FALSE" : "UNKNOWN";
-  doc["phase"] = rule.enabled
-      ? automationPhaseName(rule.machine.phase(millis(), rule.timing())) : "DISABLED";
-  doc["remaining_s"] = (rule.machine.remainingMs(millis(), rule.timing()) + 999) / 1000;
-  doc["confirmed_state"] = rule.machine.confirmedState() > 0 ? "TRUE" :
-      rule.machine.confirmedState() == 0 ? "FALSE" : "UNKNOWN";
+  doc["state"] = name(rule.state);
+  doc["phase"] = rule.enabled ? automationPhaseName(rule.phase(now)) : "DISABLED";
+  doc["remaining_s"] = (rule.remainingMs(now) + 999) / 1000;
+  doc["confirmed_state"] = name(rule.confirmedState());
   if (rule.lastRunAt) doc["last_run_s"] = rule.lastRunAt / 1000;
   doc["last_error"] = rule.lastError;
-  doc["gpio_level"] = rule.gpioLevel;
-  doc["restore_pending"] = rule.enabled && rule.restorePending;
+  if (rule.mode == RuleMode::State) doc["failures"] = rule.reconciler.failures();
   String out;
   serializeJson(doc, out);
   ws.textAll(out);
@@ -690,11 +689,18 @@ void handlePostAutomation(AsyncWebServerRequest* req, JsonVariant body) {
     return;
   }
   String err;
-  if (!automation.applyJson(arr, err)) {
+  std::vector<String> warnings;
+  if (!automation.applyJson(arr, err, &warnings)) {
     sendError(req, 400, err);
     return;
   }
-  sendOk(req);
+  JsonDocument doc;
+  doc["ok"] = true;
+  JsonArray list = doc["warnings"].to<JsonArray>();
+  for (const auto& warning : warnings) list.add(warning);
+  AsyncResponseStream* res = req->beginResponseStream("application/json");
+  serializeJson(doc, *res);
+  req->send(res);
 }
 
 // ---------------------------------------------------------------------------

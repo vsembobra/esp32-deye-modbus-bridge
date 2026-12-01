@@ -93,7 +93,7 @@ export function System() {
 
   async function save() {
     try {
-      await saveConfig(cfg);
+      await saveConfig({ ...cfg, inverters: cfg.inverters.slice(0, 1) });
       toast('Saved. The gateway is rebooting…');
     } catch (e) {
       toast(e.message, false);
@@ -159,10 +159,11 @@ export function System() {
       </div>
 
       <div class="card">
-        <h3>Inverters</h3>
-        <div class="hint">Choose a profile once and save it. Recommendations never change your selection.
-          Type checks use the currently saved RS485 settings.</div>
-        {cfg.inverters.map((inv, i) => {
+        <h3>Inverter</h3>
+        <div class="hint">One gateway serves one inverter. Choose its profile once and save it.
+          Recommendations never change your selection. Type checks use the currently saved
+          RS485 settings.</div>
+        {cfg.inverters.slice(0, 1).map((inv, i) => {
           const recommendation = recommendations[inv.addr];
           const available = recommendation?.profile && choices.some((choice) =>
             choice.profile === recommendation.profile && choice.variant === recommendation.variant);
@@ -185,10 +186,6 @@ export function System() {
                   <option key={choice.key} value={choice.key}>{choice.label}</option>
                 ))}
               </select>
-              <button class="danger" disabled={cfg.inverters.length <= 1}
-                onClick={() => set({ inverters: cfg.inverters.filter((_, j) => j !== i) })}>
-                ✕
-              </button>
             </div>
             <div class="hint profile-recommendation">
               {recommendation?.loading ? 'Checking inverter type…' : recommendation?.error
@@ -209,23 +206,10 @@ export function System() {
           </div>
           );
         })}
-        <button
-          onClick={() =>
-            set({
-              inverters: [
-                ...cfg.inverters,
-                { name: `Inverter ${cfg.inverters.length + 1}`, addr: cfg.inverters.length + 1,
-                  profile: '', variant: -1 },
-              ],
-            })
-          }
-        >
-          + Inverter
-        </button>
       </div>
 
       <div class="banner">
-        Saving reboots the gateway (Wi-Fi, bus and the inverter list
+        Saving reboots the gateway (Wi-Fi, bus and the inverter profile
         are applied at boot).
       </div>
       <button class="primary" onClick={save}>Save and reboot</button>

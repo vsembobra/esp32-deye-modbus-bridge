@@ -1,19 +1,30 @@
 #pragma once
-// Edge-triggered automation with legacy conditions or safe expressions.
+// Automation rules: legacy conditions or safe expressions.
 // Expression form:
-//   {"name":"...","enabled":true,"inv":0,
+//   {"name":"...","enabled":true,"mode":"state",
 //    "expression":"battery_sensor < 30 && !inverter_grid",
 //    "hold_s":30,"release_s":5,"cooldown_s":60,
 //    "window":{"from":"22:00","to":"06:00"},
 //    "on_true":[{"type":"device","id":"boiler","on":false}],
-//    "on_false":[{"type":"write","inv":0,"key":"...","value":8000}]}
-// Legacy {when:{all/any:[...]},then:{...}} remains fully supported.
+//    "on_false":[{"type":"write","key":"...","value":8000}]}
+//
+// Modes:
+//   state — keep the state described by the confirmed branch (see
+//           StateReconciler.h): applied after boot, reconnection, failures
+//           (with backoff) and every 5 minutes. Default for new rules.
+//   event — run a branch once per confirmed change; the first state after
+//           boot only sets the baseline. Legacy {when, then} rules use it.
+// A time window is part of the condition: outside it the rule is FALSE,
+// without a valid clock it is UNKNOWN.
+//
+// One gateway serves one inverter, so "inv" is always 0.
 #include <Arduino.h>
 #include <ArduinoJson.h>
 #include <functional>
 #include <vector>
 #include "Expression.h"
 #include "RuleStateMachine.h"
+#include "StateReconciler.h"
 
 struct Condition {
   uint8_t inv = 0;
@@ -31,6 +42,8 @@ struct Action {
   String value;  // raw JSON fragment, validated by codec::encode before saving
 };
 
+enum class RuleMode : uint8_t { Event, State };
+
 struct Rule {
   String name;
   bool enabled = true;
@@ -40,6 +53,7 @@ struct Rule {
   bool broken = false;
   String brokenError;
   String brokenJson;
+  RuleMode mode = RuleMode::Event;
   bool anyOf = false;
   std::vector<Condition> when;
   Action then;                 // legacy rules
@@ -52,24 +66,28 @@ struct Rule {
   uint32_t cooldownS = 0;
   String from, to;
 
-  RuleStateMachine machine;
+  RuleStateMachine machine;    // event mode
+  StateReconciler reconciler;  // state mode
+  bool lastOnline = false;     // state mode: detects inverter reconnection
   int state = -1;              // latest evaluated sample: -1 UNKNOWN, 0 FALSE, 1 TRUE
   int notifiedPhase = -1;
   uint32_t lastNotify = 0;
   uint32_t lastRunAt = 0;      // millis of the latest action run, zero if none
   String lastError;
 
-  // Runtime-only GPIO level reconciliation. No historical command queue.
-  struct TargetLink { uint8_t inv; bool online = false; };
-  bool gpioLevel = false;
-  bool restorePending = false;
-  int gpioSample = -1;
-  uint32_t gpioSince = 0;
-  bool actionAttempted = false;
-  std::vector<TargetLink> targetLinks;
-
   RuleTiming timing() const {
     return {holdS * 1000U, releaseS * 1000U, cooldownS * 1000U};
+  }
+  RulePhase phase(uint32_t now) const {
+    return mode == RuleMode::State ? reconciler.phase(now, timing())
+                                   : machine.phase(now, timing());
+  }
+  uint32_t remainingMs(uint32_t now) const {
+    return mode == RuleMode::State ? reconciler.remainingMs(now, timing())
+                                   : machine.remainingMs(now, timing());
+  }
+  int confirmedState() const {
+    return mode == RuleMode::State ? reconciler.confirmedState() : machine.confirmedState();
   }
 };
 
@@ -83,8 +101,9 @@ public:
   bool load();
   bool save() const;
   // User replacement. New rules must validate; rules that the UI received as
-  // broken (they carry "error") may be stored again unchanged.
-  bool applyJson(JsonArray in, String& err);
+  // broken (they carry "error") may be stored again unchanged. Non-fatal
+  // findings (two rules driving one parameter or relay) go to `warnings`.
+  bool applyJson(JsonArray in, String& err, std::vector<String>* warnings = nullptr);
   void toJson(JsonArray out, bool runtime = true) const;
   void tick();
   bool preview(size_t inv, const String& source, Value& result, String& err) const;
@@ -99,9 +118,9 @@ private:
   void revalidateBroken(uint32_t now);
   uint32_t _generation = 0;    // bumped whenever `rules` is replaced
   uint32_t _lastRevalidate = 0;
-  size_t _restoreCursor = 0;
 };
 
 const char* automationPhaseName(RulePhase phase);
+const char* automationModeName(RuleMode mode);
 
 extern Automation automation;

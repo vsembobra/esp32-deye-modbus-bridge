@@ -1,6 +1,8 @@
 #include "Automation.h"
 
 #include <LittleFS.h>
+#include <algorithm>
+#include <map>
 #include "Codec.h"
 #include "Devices.h"
 #include "FsUtil.h"
@@ -16,7 +18,13 @@ constexpr const char* RULES_PATH = "/automation.json";
 constexpr const char* RULES_BACKUP_PATH = "/automation.bad.json";
 constexpr size_t MAX_RULES = 24;
 constexpr size_t MAX_ACTIONS = 8;
+constexpr uint32_t REVALIDATE_MS = 10000;
+// A decoded value older than this many poll intervals counts as UNKNOWN:
+// one register block may fail for long while the inverter stays "online".
+constexpr uint32_t STALE_INTERVALS = 3;
+constexpr uint32_t MIN_STALE_MS = 30000;
 const char* OPS[] = {"<", "<=", ">", ">=", "==", "!="};
+const char* SINGLE_INVERTER = "this gateway controls one inverter: \"inv\" must be 0";
 
 bool validOp(const String& op) {
   for (const char* candidate : OPS) if (op == candidate) return true;
@@ -35,7 +43,6 @@ Condition conditionFromJson(JsonObject json, bool& ok) {
 }
 
 void conditionToJson(const Condition& c, JsonObject json) {
-  json["inv"] = c.inv;
   json["key"] = c.key;
   json["op"] = c.op;
   if (c.svalue.length()) json["value"] = c.svalue;
@@ -45,7 +52,6 @@ void conditionToJson(const Condition& c, JsonObject json) {
 void actionToJson(const Action& action, JsonObject json) {
   if (action.write) {
     json["type"] = "write";
-    json["inv"] = action.inv;
     json["key"] = action.key;
     JsonDocument value;
     if (!deserializeJson(value, action.value)) json["value"] = value.as<JsonVariant>();
@@ -61,18 +67,22 @@ bool parseAction(JsonObject json, Action& action, String& err) {
   action.write = !strcmp(type, "write");
   if (action.write) {
     action.inv = json["inv"] | 0;
+    if (action.inv != 0) {
+      err = SINGLE_INVERTER;
+      return false;
+    }
     action.key = json["key"] | "";
     serializeJson(json["value"], action.value);
     InverterRuntime* rt = engine.inv(action.inv);
     Item* item = rt ? rt->profile.find(action.key) : nullptr;
     if (!item || !item->writable || json["value"].isNull()) {
-      err = "unknown or read-only write target";
+      err = "unknown or read-only write target: " + action.key;
       return false;
     }
     std::vector<uint16_t> words;
     String codecError;
     if (!codec::encode(*item, json["value"], words, codecError)) {
-      err = "invalid action value: " + codecError;
+      err = action.key + ": " + codecError;
       return false;
     }
   } else {
@@ -105,6 +115,11 @@ bool parseActions(JsonVariant json, std::vector<Action>& actions, String& err) {
   return true;
 }
 
+bool fresh(const Item& item) {
+  const uint32_t limit = std::max<uint32_t>(item.interval * 1000U * STALE_INTERVALS, MIN_STALE_MS);
+  return (uint32_t)(millis() - item.lastRead) <= limit;
+}
+
 bool resolveValue(size_t inv, const String& name, Value& out) {
   if (GpioInput* input = inputs.find(name)) {
     out = input->known ? Value::boolean(input->state) : Value::unknown();
@@ -113,7 +128,7 @@ bool resolveValue(size_t inv, const String& name, Value& out) {
   InverterRuntime* rt = engine.inv(inv);
   Item* item = rt ? rt->profile.find(name) : nullptr;
   if (!item) return false;
-  if (!rt->online || !item->valid) out = Value::unknown();
+  if (!rt->online || !item->valid || !fresh(*item)) out = Value::unknown();
   else if (item->text.length()) out = Value::string(item->text);
   else out = Value::num(item->value);
   return true;
@@ -122,7 +137,7 @@ bool resolveValue(size_t inv, const String& name, Value& out) {
 bool compileExpression(size_t inv, const String& source, Expression& expression, String& err) {
   if (!expression.compile(source, err)) return false;
   if (!engine.inv(inv)) {
-    err = "unknown inverter";
+    err = "no inverter configured";
     return false;
   }
   for (const String& variable : expression.variables()) {
@@ -140,25 +155,14 @@ bool hasWrites(const std::vector<Action>& actions) {
   return false;
 }
 
-void configureGpioLevel(Rule& rule) {
-  if (!rule.expressionRule) return;
+// Rules saved before modes existed: GPIO-only expressions that write to the
+// inverter already behaved as "keep state" (GPIO level recovery).
+RuleMode legacyMode(const Rule& rule) {
+  if (!rule.expressionRule) return RuleMode::Event;
   const auto variables = rule.expression.variables();
-  if (variables.empty()) return;
-  for (const auto& variable : variables) if (!inputs.find(variable)) return;
-  for (const auto* actions : {&rule.onTrue, &rule.onFalse}) {
-    for (const auto& action : *actions) {
-      if (!action.write) continue;
-      bool present = false;
-      for (const auto& link : rule.targetLinks) if (link.inv == action.inv) present = true;
-      if (!present) {
-        Rule::TargetLink link;
-        link.inv = action.inv;
-        rule.targetLinks.push_back(link);
-      }
-    }
-  }
-  rule.gpioLevel = !rule.targetLinks.empty();
-  rule.restorePending = rule.gpioLevel;
+  if (variables.empty()) return RuleMode::Event;
+  for (const auto& variable : variables) if (!inputs.find(variable)) return RuleMode::Event;
+  return hasWrites(rule.onTrue) || hasWrites(rule.onFalse) ? RuleMode::State : RuleMode::Event;
 }
 
 const char* stateName(int state) {
@@ -176,6 +180,8 @@ const char* phaseName(RulePhase phase) {
     case RulePhase::PendingTrue: return "PENDING_TRUE";
     case RulePhase::PendingFalse: return "PENDING_FALSE";
     case RulePhase::Cooldown: return "COOLDOWN";
+    case RulePhase::Retry: return "RETRY";
+    case RulePhase::WaitingTarget: return "WAITING_FOR_INVERTER";
   }
   return "UNKNOWN";
 }
@@ -190,12 +196,13 @@ bool parseClock(const String& text, int& minutes) {
   return true;
 }
 
-bool inWindow(const Rule& rule) {
-  if (!rule.from.length() || !rule.to.length()) return true;
+// 1 inside the window (or no window), 0 outside, -1 when the clock is unknown.
+int windowState(const Rule& rule) {
+  if (!rule.from.length() || !rule.to.length()) return 1;
   struct tm time;
-  if (!getLocalTime(&time, 0)) return false;
+  if (!getLocalTime(&time, 0)) return -1;
   int from, to;
-  if (!parseClock(rule.from, from) || !parseClock(rule.to, to)) return false;
+  if (!parseClock(rule.from, from) || !parseClock(rule.to, to)) return -1;
   int now = time.tm_hour * 60 + time.tm_min;
   if (from < to) return now >= from && now < to;
   return now >= from || now < to;
@@ -205,7 +212,7 @@ bool conditionMet(const Condition& c) {
   InverterRuntime* rt = engine.inv(c.inv);
   if (!rt || !rt->online) return false;
   Item* item = rt->profile.find(c.key);
-  if (!item || !item->valid) return false;
+  if (!item || !item->valid || !fresh(*item)) return false;
   if (c.svalue.length() && (c.op == "==" || c.op == "!=")) {
     bool equal = item->text == c.svalue;
     return c.op == "==" ? equal : !equal;
@@ -221,13 +228,29 @@ bool conditionMet(const Condition& c) {
 }
 
 bool legacyRuleMet(const Rule& rule) {
-  if (!inWindow(rule) || rule.when.empty()) return false;
+  if (rule.when.empty()) return false;
   if (rule.anyOf) {
     for (const auto& condition : rule.when) if (conditionMet(condition)) return true;
     return false;
   }
   for (const auto& condition : rule.when) if (!conditionMet(condition)) return false;
   return true;
+}
+
+RuleSample evaluate(const Rule& rule) {
+  const int window = windowState(rule);
+  if (window < 0) return RuleSample::Unknown;
+  if (!rule.expressionRule)
+    return window && legacyRuleMet(rule) ? RuleSample::True : RuleSample::False;
+  const uint8_t inv = rule.inv;
+  Value value = rule.expression.evaluate([inv](const String& name, Value& out) {
+    return resolveValue(inv, name, out);
+  });
+  if (value.type == ValueType::Unknown) {
+    // Outside the window the rule is FALSE whatever the data says.
+    return window ? RuleSample::Unknown : RuleSample::False;
+  }
+  return window && value.number != 0 ? RuleSample::True : RuleSample::False;
 }
 
 bool runAction(const Action& action, String& err) {
@@ -242,18 +265,10 @@ bool runAction(const Action& action, String& err) {
 
 // Runs a rule's actions in order and stops at the first failure. Called
 // WITHOUT the state lock: relay HTTP and inverter writes can take seconds.
-bool executeActions(const String& ruleName, const std::vector<Action>& actions,
-                    bool writesOnly, bool gpioLevel, String& error) {
+bool executeActions(const String& ruleName, const std::vector<Action>& actions, String& error) {
   for (const auto& action : actions) {
-    if (writesOnly && !action.write) continue;
     String err;
-    bool available = true;
-    if (gpioLevel && action.write) {
-      auto* target = engine.inv(action.inv);
-      available = target && target->online;
-      if (!available) err = "inverter unavailable; waiting to apply current GPIO state";
-    }
-    if (!available || !runAction(action, err)) {
+    if (!runAction(action, err)) {
       error = err;
       Serial.printf("[automation] rule '%s' action failed: %s\n",
                     ruleName.c_str(), err.c_str());
@@ -267,7 +282,7 @@ bool executeActions(const String& ruleName, const std::vector<Action>& actions,
 // Runtime-only fields that the UI sends back with a rule; never stored.
 const char* const RUNTIME_KEYS[] = {
   "state", "gpio_level", "restore_pending", "phase", "remaining_s",
-  "confirmed_state", "last_run_s", "last_error", "error",
+  "confirmed_state", "last_run_s", "last_error", "error", "failures",
 };
 
 Rule brokenRule(JsonObjectConst json, const String& error) {
@@ -317,6 +332,10 @@ bool parseRule(JsonObject json, Rule& rule, String& err) {
   rule.expressionRule = json["expression"].is<const char*>();
   if (rule.expressionRule) {
     rule.inv = json["inv"] | 0;
+    if (rule.inv != 0) {
+      err = SINGLE_INVERTER;
+      return false;
+    }
     if (!compileExpression(rule.inv, json["expression"].as<const char*>(),
                            rule.expression, err)) return false;
     if (!parseActions(json["on_true"], rule.onTrue, err) ||
@@ -345,6 +364,10 @@ bool parseRule(JsonObject json, Rule& rule, String& err) {
     }
     if (!parseAction(json["then"], rule.then, err)) return false;
     for (const auto& condition : rule.when) {
+      if (condition.inv != 0) {
+        err = SINGLE_INVERTER;
+        return false;
+      }
       InverterRuntime* rt = engine.inv(condition.inv);
       if (!rt || !rt->profile.find(condition.key)) {
         err = "unknown condition key in rule: " + rule.name;
@@ -352,18 +375,63 @@ bool parseRule(JsonObject json, Rule& rule, String& err) {
       }
     }
   }
-  configureGpioLevel(rule);
+
+  const char* mode = json["mode"] | "";
+  if (!strcmp(mode, "state")) {
+    if (!rule.expressionRule) {
+      err = "keep-state mode needs an expression rule";
+      return false;
+    }
+    rule.mode = RuleMode::State;
+  } else if (!strcmp(mode, "event")) {
+    rule.mode = RuleMode::Event;
+  } else if (!*mode) {
+    rule.mode = legacyMode(rule);
+  } else {
+    err = "mode must be state or event";
+    return false;
+  }
   return true;
 }
 
-constexpr uint32_t REVALIDATE_MS = 10000;
+// Two enabled rules driving the same parameter or relay fight each other.
+void findConflicts(const std::vector<Rule>& rules, std::vector<String>& warnings) {
+  std::map<std::string, std::vector<String>> targets;
+  for (const auto& rule : rules) {
+    if (rule.broken || !rule.enabled) continue;
+    std::vector<std::string> seen;
+    auto add = [&](const Action& action) {
+      std::string target = action.write ? std::string("parameter ") + action.key.c_str()
+                                        : std::string("relay ") + action.deviceId.c_str();
+      for (const auto& previous : seen) if (previous == target) return;
+      seen.push_back(target);
+      targets[target].push_back(rule.name);
+    };
+    if (!rule.expressionRule) add(rule.then);
+    for (const auto& action : rule.onTrue) add(action);
+    for (const auto& action : rule.onFalse) add(action);
+  }
+  for (const auto& entry : targets) {
+    if (entry.second.size() < 2) continue;
+    String names;
+    for (const auto& name : entry.second) {
+      if (names.length()) names += ", ";
+      names += name;
+    }
+    warnings.push_back(String(entry.first.c_str()) + " is controlled by several rules: " + names);
+  }
+}
 
 }  // namespace
 
 const char* automationPhaseName(RulePhase phase) { return phaseName(phase); }
+const char* automationModeName(RuleMode mode) {
+  return mode == RuleMode::State ? "state" : "event";
+}
 
 void Automation::toJson(JsonArray out, bool runtime) const {
   StateLock lock;
+  const uint32_t now = millis();
   for (const auto& rule : rules) {
     JsonObject json = out.add<JsonObject>();
     if (rule.broken) {
@@ -379,8 +447,8 @@ void Automation::toJson(JsonArray out, bool runtime) const {
     }
     json["name"] = rule.name;
     json["enabled"] = rule.enabled;
+    json["mode"] = automationModeName(rule.mode);
     if (rule.expressionRule) {
-      json["inv"] = rule.inv;
       json["expression"] = rule.expression.source();
       JsonArray onTrue = json["on_true"].to<JsonArray>();
       for (const auto& action : rule.onTrue) actionToJson(action, onTrue.add<JsonObject>());
@@ -403,12 +471,11 @@ void Automation::toJson(JsonArray out, bool runtime) const {
     }
     if (!runtime) continue;
     json["state"] = stateName(rule.state);
-    json["gpio_level"] = rule.gpioLevel;
-    json["restore_pending"] = rule.enabled && rule.restorePending;
-    json["phase"] = rule.enabled
-        ? phaseName(rule.machine.phase(millis(), rule.timing())) : "DISABLED";
-    json["remaining_s"] = (rule.machine.remainingMs(millis(), rule.timing()) + 999) / 1000;
-    json["confirmed_state"] = stateName(rule.machine.confirmedState());
+    json["phase"] = rule.enabled ? phaseName(rule.phase(now)) : "DISABLED";
+    json["remaining_s"] = (rule.remainingMs(now) + 999) / 1000;
+    json["confirmed_state"] = stateName(rule.confirmedState());
+    if (rule.mode == RuleMode::State && rule.reconciler.failures())
+      json["failures"] = rule.reconciler.failures();
     if (rule.lastRunAt) json["last_run_s"] = rule.lastRunAt / 1000;
     if (rule.lastError.length()) json["last_error"] = rule.lastError;
   }
@@ -424,7 +491,6 @@ bool Automation::load() {
   StateLock lock;
   rules.clear();
   ++_generation;
-  _restoreCursor = 0;
   File file = LittleFS.open(RULES_PATH, "r");
   if (!file) return true;
   JsonDocument doc;
@@ -455,7 +521,7 @@ bool Automation::load() {
   return true;
 }
 
-bool Automation::applyJson(JsonArray in, String& err) {
+bool Automation::applyJson(JsonArray in, String& err, std::vector<String>* warnings) {
   StateLock lock;
   if (in.size() > MAX_RULES) {
     err = "too many rules (maximum 24)";
@@ -468,7 +534,7 @@ bool Automation::applyJson(JsonArray in, String& err) {
     if (!parseRule(json, rule, ruleError)) {
       // Only a rule the firmware itself reported as broken may stay broken.
       if (json["error"].isNull()) {
-        err = ruleError;
+        err = String(json["name"] | "rule") + ": " + ruleError;
         return false;
       }
       rule = brokenRule(json, ruleError);
@@ -483,7 +549,7 @@ bool Automation::applyJson(JsonArray in, String& err) {
     return false;
   }
   ++_generation;
-  _restoreCursor = 0;
+  if (warnings) findConflicts(rules, *warnings);
   return true;
 }
 
@@ -537,10 +603,12 @@ bool Automation::usesInput(const String& id) const {
   return false;
 }
 
+// Keep-state targets are polled every few seconds: they also prove that the
+// inverter link is alive for maps without energy-flow sensors.
 bool Automation::pollsWrite(size_t inv, const String& key) const {
   StateLock lock;
   for (const auto& rule : rules) {
-    if (!rule.enabled || !rule.gpioLevel) continue;
+    if (rule.broken || !rule.enabled || rule.mode != RuleMode::State) continue;
     for (const auto* actions : {&rule.onTrue, &rule.onFalse})
       for (const auto& action : *actions)
         if (action.write && action.inv == inv && action.key == key) return true;
@@ -550,38 +618,18 @@ bool Automation::pollsWrite(size_t inv, const String& key) const {
 
 void Automation::tick() {
   StateLock lock;
-  uint32_t now = millis();
-  bool restored = false;
+  const uint32_t now = millis();
   revalidateBroken(now);
-
-  // Runs actions with the state lock released. Returns false if the rule list
-  // was replaced meanwhile: the caller must then stop touching `rules`.
-  auto run = [&](size_t index, const std::vector<Action>& actions,
-                 bool writesOnly, bool& ok) -> bool {
-    const std::vector<Action> copy = actions;
-    const String name = rules[index].name;
-    const bool gpioLevel = rules[index].gpioLevel;
-    const uint32_t generation = _generation;
-    String error;
-    lock.unlock();
-    ok = executeActions(name, copy, writesOnly, gpioLevel, error);
-    lock.lock();
-    if (generation != _generation) return false;
-    rules[index].lastError = ok ? "" : error;
-    return true;
-  };
 
   for (size_t index = 0; index < rules.size(); index++) {
     Rule& rule = rules[index];
-    const int oldState = rule.state;
-    const bool oldRestore = rule.restorePending;
     if (rule.broken) continue;
+    const int oldState = rule.state;
     if (!rule.enabled) {
       rule.machine.reset();
+      rule.reconciler.reset();
+      rule.lastOnline = false;
       rule.state = -1;
-      rule.gpioSample = -1;
-      rule.actionAttempted = false;
-      rule.restorePending = rule.gpioLevel;
       if (oldState != -1 || rule.notifiedPhase != -2) {
         if (onRule) onRule(index, rule);
         rule.notifiedPhase = -2;
@@ -590,101 +638,53 @@ void Automation::tick() {
       continue;
     }
 
-    RuleSample sample = RuleSample::Unknown;
-    if (rule.expressionRule) {
-      uint8_t expressionInv = rule.inv;
-      Value value = rule.expression.evaluate([expressionInv](const String& name, Value& out) {
-        return resolveValue(expressionInv, name, out);
-      });
-      if (value.type != ValueType::Unknown && inWindow(rule))
-        sample = value.number != 0 ? RuleSample::True : RuleSample::False;
-    } else {
-      sample = legacyRuleMet(rule) ? RuleSample::True : RuleSample::False;
-    }
+    const RuleSample sample = evaluate(rule);
     rule.state = sample == RuleSample::True ? 1 : sample == RuleSample::False ? 0 : -1;
 
-    if (rule.gpioLevel) {
-      for (auto& link : rule.targetLinks) {
-        auto* target = engine.inv(link.inv);
-        bool online = target && target->online;
-        if (online != link.online) rule.restorePending = true;
-        link.online = online;
-      }
-      if (rule.gpioSample != rule.state) {
-        rule.gpioSample = rule.state;
-        rule.gpioSince = now;
-      }
-      if (rule.state < 0) rule.restorePending = true;
+    RuleAction action;
+    if (rule.mode == RuleMode::State) {
+      const auto* rt = engine.inv(rule.inv);
+      const bool online = rt && rt->online;
+      const bool writes = hasWrites(rule.onTrue) || hasWrites(rule.onFalse);
+      const bool reconnected = writes && online && !rule.lastOnline;
+      rule.lastOnline = online;
+      action = rule.reconciler.update(sample, now, rule.timing(),
+          !rule.onTrue.empty(), !rule.onFalse.empty(),
+          online || !hasWrites(rule.onTrue), online || !hasWrites(rule.onFalse), reconnected);
+    } else {
+      const bool hasTrue = rule.expressionRule ? !rule.onTrue.empty() : true;
+      const bool hasFalse = rule.expressionRule && !rule.onFalse.empty();
+      action = rule.machine.update(sample, now, rule.timing(), hasTrue, hasFalse,
+                                   rule.expressionRule);
     }
 
-    const bool hasTrueActions = rule.expressionRule ? !rule.onTrue.empty() : true;
-    const bool hasFalseActions = rule.expressionRule && !rule.onFalse.empty();
-    const uint32_t qualificationMs = (rule.state > 0 ? rule.holdS : rule.releaseS) * 1000U;
-    const bool qualified = !rule.gpioLevel ||
-        (rule.state >= 0 && now - rule.gpioSince >= qualificationMs);
-    RuleAction action = rule.machine.update(sample, now, rule.timing(),
-        hasTrueActions, hasFalseActions, rule.expressionRule, qualified);
     bool attempted = false;
     if (action == RuleAction::OnTrue || action == RuleAction::OnFalse) {
+      attempted = true;
       rule.lastRunAt = now;
-      attempted = rule.actionAttempted = true;
-      const bool onTrue = action == RuleAction::OnTrue;
-      const std::vector<Action> single = {rule.then};
-      const auto& actions = !onTrue ? rule.onFalse : rule.expressionRule ? rule.onTrue : single;
-      bool ok = false;
-      if (!run(index, actions, false, ok)) return;  // rules replaced meanwhile
-      Rule& current = rules[index];
-      if (current.gpioLevel) current.restorePending = !ok && hasWrites(actions);
+      const std::vector<Action> actions = action == RuleAction::OnFalse ? rule.onFalse
+          : rule.expressionRule ? rule.onTrue : std::vector<Action>{rule.then};
+      const String name = rule.name;
+      const uint32_t generation = _generation;
+      String error;
+      lock.unlock();
+      const bool ok = executeActions(name, actions, error);
+      lock.lock();
+      if (generation != _generation) return;  // rules replaced meanwhile
+      Rule& done = rules[index];
+      done.lastError = ok ? "" : error;
+      if (done.mode == RuleMode::State) done.reconciler.finish(ok, millis());
     }
 
     Rule& current = rules[index];
-    // Reconcile only the latest stable GPIO level. Successful normal edges
-    // already applied their writes; recovery never repeats relay commands.
-    if (current.gpioLevel && current.restorePending && !attempted && current.state >= 0) {
-      const auto phase = current.machine.phase(now, current.timing());
-      const uint32_t stableMs = (current.state ? current.holdS : current.releaseS) * 1000U;
-      bool stable = now - current.gpioSince >= stableMs &&
-          current.machine.confirmedState() == current.state &&
-          phase != RulePhase::PendingTrue && phase != RulePhase::PendingFalse &&
-          phase != RulePhase::Cooldown;
-      const auto& actions = current.state ? current.onTrue : current.onFalse;
-      if (stable && !hasWrites(actions)) {
-        current.restorePending = false;
-        current.lastError = "";
-      } else if (stable) {
-        bool online = true;
-        for (const auto& item : actions) {
-          if (!item.write) continue;
-          auto* target = engine.inv(item.inv);
-          if (!target || !target->online) online = false;
-        }
-        const uint32_t interval = current.cooldownS > 5 ? current.cooldownS * 1000U : 5000U;
-        if (online && !restored && index >= _restoreCursor &&
-            (!current.actionAttempted || now - current.lastRunAt >= interval)) {
-          bool ok = false;
-          if (!run(index, actions, true, ok)) return;  // rules replaced meanwhile
-          Rule& after = rules[index];
-          after.restorePending = !ok;
-          after.lastRunAt = now;
-          attempted = after.actionAttempted = true;
-          after.machine.recordRun(now);
-          restored = true;
-          _restoreCursor = (index + 1) % rules.size();
-        }
-      }
-    }
-
-    Rule& notified = rules[index];
-    const RulePhase phase = notified.machine.phase(now, notified.timing());
-    const bool changing = phase == RulePhase::PendingTrue ||
-        phase == RulePhase::PendingFalse || phase == RulePhase::Cooldown;
-    if (attempted || oldRestore != notified.restorePending || oldState != notified.state ||
-        notified.notifiedPhase != (int)phase ||
-        (changing && (uint32_t)(now - notified.lastNotify) >= 1000)) {
-      if (onRule) onRule(index, notified);
-      notified.notifiedPhase = (int)phase;
-      notified.lastNotify = now;
+    const RulePhase phase = current.phase(now);
+    const bool changing = phase == RulePhase::PendingTrue || phase == RulePhase::PendingFalse ||
+        phase == RulePhase::Cooldown || phase == RulePhase::Retry;
+    if (attempted || oldState != current.state || current.notifiedPhase != (int)phase ||
+        (changing && (uint32_t)(now - current.lastNotify) >= 1000)) {
+      if (onRule) onRule(index, current);
+      current.notifiedPhase = (int)phase;
+      current.lastNotify = now;
     }
   }
-  if (!restored) _restoreCursor = 0;
 }

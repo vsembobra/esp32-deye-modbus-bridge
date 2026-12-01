@@ -164,13 +164,24 @@ class H(BaseHTTPRequestHandler):
                 if device["id"] == body.get("id"): device["on"] = body.get("on", False)
             return self._json({"ok": True, "done": True, "success": True})
         if path == "/api/automation":
-            RULES = [{**r, "state": r.get("state", "UNKNOWN"),
-                      "gpio_level": r.get("gpio_level", False),
-                      "restore_pending": r.get("restore_pending", False),
+            RULES = [{**r, "mode": r.get("mode", "event"),
+                      "state": r.get("state", "UNKNOWN"),
                       "phase": r.get("phase", "BASELINE"),
                       "confirmed_state": r.get("confirmed_state", "UNKNOWN"),
                       "remaining_s": r.get("remaining_s", 0)} for r in body.get("rules", [])]
-            return self._json({"ok": True})
+            # Same non-fatal check as the firmware: one target, several rules.
+            owners = {}
+            for r in RULES:
+                if r.get("enabled", True) is False: continue
+                seen = set()
+                for a in (r.get("on_true") or []) + (r.get("on_false") or []):
+                    target = (f"parameter {a.get('key')}" if a.get("type") == "write"
+                              else f"relay {a.get('id')}")
+                    if target not in seen:
+                        seen.add(target); owners.setdefault(target, []).append(r.get("name"))
+            warnings = [f"{t} is controlled by several rules: {', '.join(n)}"
+                        for t, n in owners.items() if len(n) > 1]
+            return self._json({"ok": True, "warnings": warnings})
         if path == "/api/write":
             key, value = body.get("key"), body.get("value")
             for it in ITEMS["items"]:

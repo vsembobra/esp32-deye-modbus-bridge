@@ -46,7 +46,7 @@ def main() -> int:
          ROOT / "firmware/.pio/libdeps/esp32-s3-gateway/ArduinoJson/src"),
         ("settings_test", [firmware / "Settings.cpp"], ROOT / "tools/profile_test", firmware,
          ROOT / "firmware/.pio/libdeps/esp32-s3-gateway/ArduinoJson/src"),
-        ("gpio_recovery_test", [firmware / "Automation.cpp", firmware / "Expression.cpp",
+        ("automation_state_test", [firmware / "Automation.cpp", firmware / "Expression.cpp",
          firmware / "Profile.cpp", firmware / "Codec.cpp"], ROOT / "tools/profile_test", firmware,
          ROOT / "firmware/.pio/libdeps/esp32-s3-gateway/ArduinoJson/src"),
         ("gpio_engine_test", [firmware / "ModbusEngine.cpp", firmware / "Automation.cpp",

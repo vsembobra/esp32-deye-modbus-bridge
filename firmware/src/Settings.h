@@ -30,7 +30,7 @@ public:
   Rs485Config rs485;
   String tz = "UTC0";           // POSIX TZ, e.g. "MSK-3" (needed for time-window rules)
   String uiPassword = "1234";   // unlocks password-protected settings pages
-  std::vector<InverterConfig> inverters;
+  std::vector<InverterConfig> inverters;  // exactly one: one gateway per inverter
 
   bool load();                 // /config.json -> fields (defaults if missing)
   bool save() const;

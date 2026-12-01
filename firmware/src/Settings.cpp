@@ -55,9 +55,13 @@ bool Settings::load() {
   rs485.de = doc["rs485"]["de"] | rs485.de;
   rs485.baud = doc["rs485"]["baud"] | rs485.baud;
 
-  for (JsonObject inv : doc["inverters"].as<JsonArray>()) {
-    inverters.push_back(readInverter(inv));
-  }
+  // One gateway serves exactly one inverter. Older configs could list
+  // several; keep the first and ignore the rest (logged, never auto-saved).
+  JsonArray saved = doc["inverters"].as<JsonArray>();
+  if (saved.size() > 0) inverters.push_back(readInverter(saved[0]));
+  if (saved.size() > 1)
+    Serial.printf("[cfg] %u inverters configured; only the first one is used\n",
+                  (unsigned)saved.size());
   if (inverters.empty()) inverters.push_back(InverterConfig{});
   return true;
 }
@@ -94,8 +98,8 @@ bool Settings::applyJson(JsonObject in, String& err) {
     err = "at least one inverter is required";
     return false;
   }
-  if (invs.size() > 8) {
-    err = "max 8 inverters";
+  if (invs.size() > 1) {
+    err = "one gateway serves exactly one inverter";
     return false;
   }
   std::vector<int> addresses;
