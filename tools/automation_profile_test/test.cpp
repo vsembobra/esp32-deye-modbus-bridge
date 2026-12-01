@@ -67,14 +67,31 @@ int main() {
 
   CHECK(engine.begin());
   writeFixture(savedRule);
-  // Missing schema must preserve the saved rule file until a profile is available.
+  // Missing schema keeps the rule as a disabled "broken" entry, never rewrites
+  // the saved file, and retries validation periodically.
   Automation delayed;
   delayed.begin();
-  CHECK(delayed.rules.empty());
+  CHECK(delayed.rules.size() == 1 && delayed.rules[0].broken);
+  CHECK(delayed.rules[0].brokenError.length());
   now = 6000;
   delayed.tick();
-  CHECK(delayed.rules.empty() && writes.empty());
+  CHECK(delayed.rules.size() == 1 && delayed.rules[0].broken && writes.empty());
   CHECK(readFixture() == savedRule);
+  {
+    // The UI sends a reported broken rule back unchanged: it stays stored.
+    JsonDocument shown;
+    delayed.toJson(shown.to<JsonArray>());
+    CHECK(shown[0]["error"].is<const char*>() && shown[0]["phase"] == "INVALID");
+    String error;
+    CHECK(delayed.applyJson(shown.as<JsonArray>(), error));
+    CHECK(delayed.rules.size() == 1 && delayed.rules[0].broken);
+    JsonDocument stored;
+    CHECK(!deserializeJson(stored, readFixture()));
+    CHECK(stored[0]["error"].isNull() && stored[0]["expression"] == "battery_voltage_sensor > 300");
+    // A new invalid rule (no "error" from the firmware) is still rejected.
+    shown[0].remove("error");
+    CHECK(!delayed.applyJson(shown.as<JsonArray>(), error));
+  }
 
   // Supply an explicit HV schema. Retried rules must use its 400 V write
   // limits; this test does not invoke or model automatic identity detection.
@@ -87,7 +104,7 @@ int main() {
   voltage->value = 400;
   now += 6000;
   delayed.tick();
-  CHECK(delayed.rules.size() == 1);
+  CHECK(delayed.rules.size() == 1 && !delayed.rules[0].broken);
   CHECK(writes.empty());  // initial TRUE establishes the safe baseline
   voltage->value = 200;
   ++now;

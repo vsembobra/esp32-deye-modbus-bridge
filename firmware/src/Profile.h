@@ -66,7 +66,10 @@ struct FlowMap {
 class Profile {
 public:
   // Read base JSON, then apply embedded model overrides (0=LV, 1=HV for p3).
-  bool load(const char* profileName, uint8_t modelVariant = 0);
+  // onlyKeys keeps just those items (and skips the UI layout): enough to
+  // check rules against another profile without a second full copy in RAM.
+  bool load(const char* profileName, uint8_t modelVariant = 0,
+            const std::vector<String>* onlyKeys = nullptr);
   Item* find(const String& key);
   const char* getName() const { return name.c_str(); }
 

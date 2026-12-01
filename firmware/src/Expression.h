@@ -1,6 +1,8 @@
 #pragma once
 // Small, safe expression language for automation rules. No arbitrary code.
-// Supports names, numbers, strings, true/false, (), !, &&, || and comparisons.
+// Supports names, numbers, strings, true/false, (), !, &&, ||, comparisons,
+// arithmetic (+ - * / and unary minus) and abs(x), min(a, b), max(a, b).
+// Any UNKNOWN operand makes arithmetic UNKNOWN; division by zero is UNKNOWN.
 #include <Arduino.h>
 #include <functional>
 #include <vector>
@@ -29,7 +31,10 @@ public:
   const String& source() const { return _source; }
 
   // Public only so evaluation helpers can share the comparison operator type.
-  enum class Op : uint8_t { Constant, Name, Not, And, Or, Eq, Ne, Lt, Le, Gt, Ge };
+  enum class Op : uint8_t {
+    Constant, Name, Not, And, Or, Eq, Ne, Lt, Le, Gt, Ge,
+    Add, Sub, Mul, Div, Neg, Abs, Min, Max,
+  };
 
 private:
   struct Node {

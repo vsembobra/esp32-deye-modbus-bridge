@@ -452,6 +452,51 @@ try {
         rule.hold_s !== 12 || rule.release_s !== 7 || rule.cooldown_s !== 60 ||
         state.width !== state.scrollWidth)
       throw new Error('expression rule/timing/GPIO/mobile/no-write check failed');
+
+    const evaluate = async (expression) => (await cdp.call('Runtime.evaluate',
+      { expression, returnByValue: true, awaitPromise: true })).result.value;
+    // Settings are searchable as variables once the user types.
+    await evaluate(`(() => {
+      const input = document.querySelector('.expression-input');
+      input.focus(); __set(input, 'battery_capac'); input.setSelectionRange(13, 13);
+      input.dispatchEvent(new KeyboardEvent('keyup', {bubbles: true}));
+    })()`);
+    await sleep(150);
+    const settingSearch = JSON.parse(await evaluate(`JSON.stringify([...document.querySelectorAll('.suggestions code')].map((el) => el.textContent))`));
+    console.log('setting-search', settingSearch);
+    if (!settingSearch.includes('battery_capacity_number')) throw new Error('settings are not searchable');
+    await evaluate(`__set(document.querySelector('.expression-input'), '')`);
+
+    // Edit the saved rule in place.
+    await evaluate(`document.querySelector('.rule-edit').click()`);
+    await sleep(150);
+    const editHeading = await evaluate(`[...document.querySelectorAll('h4')].find((h) => h.textContent.startsWith('Edit rule'))?.textContent`);
+    const editedExpression = await evaluate(`document.querySelector('.expression-input').value`);
+    if (!editHeading || !editedExpression.includes('battery_sensor > 80'))
+      throw new Error('Edit did not load the rule into the editor');
+    await evaluate(`__set(document.querySelector('.rule-name'), 'Peak shaving edited')`);
+    await sleep(100);
+    await evaluate(`[...document.querySelectorAll('button')].find((b) => b.textContent === 'Save changes').click()`);
+    await sleep(500);
+    const edited = JSON.parse(await evaluate(`JSON.stringify({saved: window.__savedRules.at(-1),
+      rows: document.querySelectorAll('.rule-row').length})`));
+    console.log('rule-edit', JSON.stringify(edited.saved));
+    if (edited.rows !== 1 || edited.saved?.rules?.length !== 1 ||
+        edited.saved.rules[0].name !== 'Peak shaving edited' || edited.saved.rules[0].hold_s !== 12 ||
+        'state' in edited.saved.rules[0])
+      throw new Error('editing replaced, duplicated or polluted the rule');
+
+    // Templates fill the editor; Check actions is a dry run without writes.
+    await evaluate(`[...document.querySelectorAll('.template')].find((b) => b.textContent === 'Shed load at low SOC').click()`);
+    await sleep(150);
+    const template = await evaluate(`document.querySelector('.expression-input').value`);
+    if (template !== 'soc < 25') throw new Error(`template did not fill the editor: ${template}`);
+    await evaluate(`document.querySelector('.check-actions').click()`);
+    await sleep(400);
+    const dryRun = await evaluate(`document.querySelector('.dry-run')?.textContent || document.querySelector('.rule-error')?.textContent`);
+    console.log('dry-run', dryRun);
+    if (!dryRun?.includes('would do') || (await evaluate('window.__writes.length')) !== 0)
+      throw new Error('Check actions did not show a dry run');
     const shot = await cdp.call('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
     await writeFile(join(root, 'artifacts', 'ui-automation-mobile.png'), Buffer.from(shot.data, 'base64'));
   }
@@ -528,36 +573,118 @@ try {
     }
   }
 
-  async function gpioRecoveryStatusCheck() {
+  async function firmwareCardCheck() {
+    const evaluate = async (expression) => (await cdp.call('Runtime.evaluate',
+      {expression, returnByValue:true, awaitPromise:true})).result.value;
+    await cdp.call('Page.navigate', {url:`http://127.0.0.1:${port}/?firmware#sys`});
+    await sleep(1200);
+    const card = await evaluate(`JSON.stringify({text: document.querySelector('.firmware')?.textContent || '',
+      upload: !!document.querySelector('.firmware input[type=file]'),
+      previous: !!document.querySelector('.firmware-previous')})`).then(JSON.parse);
+    console.log('firmware-card', card.text.slice(0, 80));
+    if (!card.text.includes('mock-1.0') || !card.upload || !card.previous)
+      throw new Error('firmware card is missing its version, upload or rollback control');
+  }
+
+  async function loginCheck() {
+    const post = (path, body) => fetch(`http://127.0.0.1:${port}${path}`, {method:'POST',
+      headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+    const evaluate = async (expression) => (await cdp.call('Runtime.evaluate',
+      {expression, returnByValue:true, awaitPromise:true})).result.value;
+    const fill = (selector, value) => evaluate(`(() => { const el = document.querySelector('${selector}');
+      el.value = ${JSON.stringify(value)}; el.dispatchEvent(new Event('input', {bubbles:true})); })()`);
+    const submit = (form) => evaluate(`document.querySelector('${form} button[type=submit]').click()`);
+    const view = () => evaluate(`JSON.stringify({login: !!document.querySelector('.login-form'),
+      change: !!document.querySelector('.password-form.card'), nav: document.querySelectorAll('nav button').length,
+      error: document.querySelector('.rule-error')?.textContent || ''})`).then(JSON.parse);
+    await post('/api/__mock_auth', {enforce: true});
+    try {
+      await cdp.call('Page.navigate', {url:`http://127.0.0.1:${port}/?login#dash`});
+      await sleep(1000);
+      let state = await view();
+      if (!state.login || state.nav) throw new Error(`login form missing: ${JSON.stringify(state)}`);
+      await fill('.login-form input[name=username]', 'admin');
+      await fill('.login-form input[name=password]', 'wrong');
+      await sleep(50); await submit('.login-form'); await sleep(300);
+      state = await view();
+      if (!state.login || !state.error.includes('wrong')) throw new Error('wrong password was accepted');
+      await fill('.login-form input[name=password]', 'admin');
+      await sleep(50); await submit('.login-form'); await sleep(400);
+      state = await view();
+      if (!state.change || state.nav) throw new Error(`default password did not force a change: ${JSON.stringify(state)}`);
+      await fill('.password-form input[name=current]', 'admin');
+      await fill('.password-form input[name=new-password]', 'Str0ng-pass');
+      await fill('.password-form input[name=confirm-password]', 'Str0ng-pas');
+      await sleep(50); await submit('.password-form'); await sleep(200);
+      state = await view();
+      if (!state.change || !state.error.includes('match')) throw new Error('password mismatch was not caught');
+      await fill('.password-form input[name=confirm-password]', 'Str0ng-pass');
+      await sleep(50); await submit('.password-form'); await sleep(800);
+      state = await view();
+      if (state.login || state.change || state.nav < 5) throw new Error(`app did not open after the change: ${JSON.stringify(state)}`);
+      await cdp.call('Page.navigate', {url:`http://127.0.0.1:${port}/?login-reload#dash`});
+      await sleep(1000);
+      state = await view();
+      if (state.login || state.nav < 5) throw new Error('session did not survive a page reload');
+      console.log('login', 'default login -> forced password change -> app -> reload ok');
+    } finally {
+      await post('/api/__mock_auth', {enforce: false});
+    }
+  }
+
+  async function ruleCompatibilityCheck() {
+    const evaluate = async (expression) => (await cdp.call('Runtime.evaluate',
+      {expression, returnByValue:true, awaitPromise:true})).result.value;
+    await cdp.call('Page.navigate', {url:`http://127.0.0.1:${port}/?compat#sys`});
+    await sleep(1300);
+    const current = await evaluate(`document.querySelector('.inverter-profile').value`);
+    const other = current === 'deye_hybrid:0' ? 'deye_p3:1' : 'deye_hybrid:0';
+    await evaluate(`(() => { const el = document.querySelector('.inverter-profile');
+      el.value = '${other}'; el.dispatchEvent(new Event('change', {bubbles: true})); })()`);
+    await sleep(600);
+    const text = await evaluate(`document.querySelector('.rule-compat')?.textContent`);
+    console.log('rule-compatibility', text);
+    if (!text?.includes('will stop running') || !text.includes('grid_max_export_power_number'))
+      throw new Error('changing the inverter type did not report incompatible rules');
+  }
+
+  async function keepStateStatusCheck() {
     const initial = (await fetch(`http://127.0.0.1:${port}/api/automation`).then(r=>r.json())).rules;
-    const pending = {...initial[0], expression:'gpio_4', gpio_level:true,
-      restore_pending:true, state:'FALSE',phase:'IDLE',confirmed_state:'FALSE'};
+    const waiting = {...initial[0], expression:'gpio_4', mode:'state',
+      state:'TRUE', phase:'WAITING_FOR_INVERTER', confirmed_state:'TRUE'};
     const save = rules => fetch(`http://127.0.0.1:${port}/api/automation`, {method:'POST',
       headers:{'Content-Type':'application/json'},body:JSON.stringify({rules})});
-    await save([pending]);
+    await save([waiting]);
     const injected = await cdp.call('Page.addScriptToEvaluateOnNewDocument', {source:`
       window.WebSocket = class {
         static OPEN = 1;
         constructor() { this.readyState=1; window.__statusSocket=this;
           setTimeout(()=>this.onopen?.(),0); }
         send() {}
+        close() {}
       };`});
+    const read = async () => (await cdp.call('Runtime.evaluate', {returnByValue:true,
+      expression:`JSON.stringify({phase: document.querySelector('.rule-phase')?.textContent,
+        mode: document.querySelector('.mode-badge')?.textContent})`})).result.value;
     try {
-      await cdp.call('Page.navigate', {url:`http://127.0.0.1:${port}/#auto`});
-      await sleep(1000);
-      let result = await cdp.call('Runtime.evaluate', {
-        expression:`document.querySelector('.gpio-level-status')?.textContent`, returnByValue:true});
-      if (!result.result.value?.includes('Waiting to apply'))
-        throw new Error('GPIO pending recovery status is missing from REST-loaded rules');
+      // A query string forces a real reload: a hash-only change would keep the
+      // previous page state and skip the injected WebSocket stub.
+      await cdp.call('Page.navigate', {url:`http://127.0.0.1:${port}/?keep-state#auto`});
+      let result;
+      for (let attempt = 0; attempt < 20; attempt++) {
+        await sleep(150);
+        result = JSON.parse(await read());
+        if (result.phase) break;
+      }
+      if (!result.phase?.includes('Waiting for the inverter') || result.mode !== 'keep state')
+        throw new Error(`keep-state status missing from REST-loaded rules: ${JSON.stringify(result)}`);
       await cdp.call('Runtime.evaluate', {expression:`window.__statusSocket.onmessage({data:JSON.stringify({
-        t:'rule',index:0,state:'FALSE',phase:'IDLE',confirmed_state:'FALSE',gpio_level:true,
-        restore_pending:false,last_error:''})})`});
+        t:'rule',index:0,state:'TRUE',phase:'ACTIVE',confirmed_state:'TRUE',last_error:''})})`});
       await sleep(100);
-      result = await cdp.call('Runtime.evaluate', {
-        expression:`document.querySelector('.gpio-level-status')?.textContent`, returnByValue:true});
-      if (!result.result.value?.includes('recover after reconnection') || result.result.value.includes('Waiting'))
-        throw new Error('WebSocket completion did not clear pending GPIO recovery status');
-      console.log('gpio-recovery-status', result.result.value);
+      result = JSON.parse(await read());
+      if (!result.phase?.includes('TRUE state applied'))
+        throw new Error(`WebSocket update did not refresh the rule phase: ${JSON.stringify(result)}`);
+      console.log('keep-state-status', result.phase);
     } finally {
       await cdp.call('Page.removeScriptToEvaluateOnNewDocument', {identifier:injected.identifier});
       await save(initial);
@@ -571,7 +698,10 @@ try {
   await settingsCheck();
   await inverterCheck();
   await automationCheck();
-  await gpioRecoveryStatusCheck();
+  await ruleCompatibilityCheck();
+  await firmwareCardCheck();
+  await loginCheck();
+  await keepStateStatusCheck();
   await view('desktop', 1200, 900, false);
   }
   await cdp.call('Browser.close');

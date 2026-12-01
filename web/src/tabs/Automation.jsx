@@ -1,8 +1,9 @@
 // Automation: relays, debounced GPIO inputs and safe expression rules.
 import { useEffect, useRef, useState } from 'preact/hooks';
 import {
-  devices, inputs, rules, items, values, currentInv,
+  devices, inputs, rules, items, values, currentInv, status,
   saveDevices, saveInputs, saveRules, toggleDevice, previewExpression, requestRead, toast,
+  setSubscriptions, validateRule,
 } from '../store.js';
 
 function DeviceRow({ d, onToggle, onDelete }) {
@@ -12,6 +13,7 @@ function DeviceRow({ d, onToggle, onDelete }) {
         {d.name}
         <div class="hint">
           {d.type}{d.host ? ` · ${d.host}` : ''}{d.pin >= 0 ? ` · GPIO${d.pin}` : ''}
+          {d.type === 'gpio' ? ` · at boot: ${d.boot === 'last' ? 'last state' : 'off'}` : ''}
         </div>
       </div>
       <span class="ctrl">
@@ -26,7 +28,7 @@ function DeviceRow({ d, onToggle, onDelete }) {
 }
 
 function DeviceEditor() {
-  const blank = { id: '', name: '', type: 'tasmota', host: '', pin: '' };
+  const blank = { id: '', name: '', type: 'tasmota', host: '', pin: '', boot: 'off' };
   const [form, setForm] = useState(blank);
 
   async function add() {
@@ -34,7 +36,7 @@ function DeviceEditor() {
     const device = {
       id: form.id.trim(), name: form.name.trim() || form.id.trim(), type: form.type,
       ...(form.type === 'gpio'
-        ? { pin: parseInt(form.pin, 10) }
+        ? { pin: parseInt(form.pin, 10), boot: form.boot }
         : { host: form.host.trim() }),
     };
     try {
@@ -69,8 +71,15 @@ function DeviceEditor() {
           <option value="gpio">On-board GPIO output</option>
         </select>
         {form.type === 'gpio' ? (
-          <input placeholder="GPIO pin" type="number" value={form.pin}
-            onInput={(e) => setForm({ ...form, pin: e.target.value })} />
+          <>
+            <input placeholder="GPIO pin" type="number" value={form.pin}
+              onInput={(e) => setForm({ ...form, pin: e.target.value })} />
+            <select value={form.boot} title="Output level after a reboot or power loss"
+              onChange={(e) => setForm({ ...form, boot: e.target.value })}>
+              <option value="off">At boot: off (safe)</option>
+              <option value="last">At boot: restore last state</option>
+            </select>
+          </>
         ) : (
           <input placeholder="IP address" value={form.host}
             onInput={(e) => setForm({ ...form, host: e.target.value })} />
@@ -154,15 +163,60 @@ function InputEditor() {
   );
 }
 
-function actionText(action) {
-  return action.type === 'write'
-    ? `write ${action.key} = ${JSON.stringify(action.value)}`
-    : `${action.id} → ${action.on ? 'ON' : 'OFF'}`;
+function actionText(action, itemsByKey) {
+  if (action.type !== 'write') return `${action.id} → ${action.on ? 'ON' : 'OFF'}`;
+  const item = itemsByKey[action.key];
+  const value = typeof action.value === 'boolean' ? (action.value ? 'enabled' : 'disabled')
+    : `${action.value}${item?.uom ? ` ${item.uom}` : ''}`;
+  return `${item?.name || action.key} = ${value}`;
 }
 
-function RuleRow({ rule, index, itemsByKey }) {
+const PHASES = {
+  BASELINE: 'Waiting for the first reading',
+  WAITING_FOR_DATA: 'No data — keeping the last state',
+  IDLE: 'FALSE state applied',
+  ACTIVE: 'TRUE state applied',
+  PENDING_TRUE: 'Becoming TRUE',
+  PENDING_FALSE: 'Becoming FALSE',
+  COOLDOWN: 'Cooldown before the next run',
+  RETRY: 'Action failed — retrying',
+  WAITING_FOR_INVERTER: 'Waiting for the inverter link',
+  DISABLED: 'Disabled',
+  INVALID: 'Invalid',
+};
+
+function phaseText(rule) {
+  let text = PHASES[rule.phase] || rule.phase.replace(/_/g, ' ');
+  if (rule.mode !== 'state') {
+    if (rule.phase === 'IDLE') text = 'FALSE';
+    if (rule.phase === 'ACTIVE') text = 'TRUE';
+  }
+  if (rule.remaining_s > 0) text += ` · ${rule.remaining_s} s left`;
+  if (rule.failures > 1) text += ` · ${rule.failures} failed attempts`;
+  return text;
+}
+
+async function saveRulesWithFeedback(next, okText) {
+  try {
+    const warnings = await saveRules(next);
+    for (const warning of warnings) toast(`Warning: ${warning}`, false);
+    if (okText) toast(okText);
+    return true;
+  } catch (e) {
+    toast(e.message, false);
+    return false;
+  }
+}
+
+// Fields the firmware adds at runtime; never sent back as part of an edit.
+const RUNTIME_FIELDS = ['state', 'phase', 'remaining_s', 'confirmed_state', 'last_run_s',
+  'last_error', 'failures', 'error', 'gpio_level', 'restore_pending'];
+
+function RuleRow({ rule, index, itemsByKey, editing, onEdit, onDuplicate }) {
   let description;
-  if (rule.expression) {
+  if (rule.error) {
+    description = rule.expression || rule.name;
+  } else if (rule.expression) {
     description = rule.expression;
   } else {
     const conditions = rule.when?.all || rule.when?.any || [];
@@ -170,45 +224,43 @@ function RuleRow({ rule, index, itemsByKey }) {
     description = `${mode}: ${conditions.map((c) =>
       `${itemsByKey[c.key]?.name || c.key} ${c.op} ${JSON.stringify(c.value)}`).join('; ')}`;
   }
-  const actions = rule.expression
-    ? [...(rule.on_true || []).map((a) => `TRUE: ${actionText(a)}`),
-       ...(rule.on_false || []).map((a) => `FALSE: ${actionText(a)}`)]
-    : [actionText(rule.then)];
-
-  async function change(next) {
-    try { await saveRules(next); }
-    catch (e) { toast(e.message, false); }
-  }
+  const actions = rule.error ? [] : rule.expression
+    ? [...(rule.on_true || []).map((a) => `TRUE: ${actionText(a, itemsByKey)}`),
+       ...(rule.on_false || []).map((a) => `FALSE: ${actionText(a, itemsByKey)}`)]
+    : [actionText(rule.then, itemsByKey)];
 
   return (
-    <div class="rule-row">
+    <div class={`rule-row ${editing ? 'editing' : ''}`}>
       <div class="rule-head">
         <strong>{rule.name}</strong>
+        {!rule.error && (
+          <span class="mode-badge" title={rule.mode === 'state'
+            ? 'Keeps the state: re-applied after boot, reconnection, errors and every 5 min'
+            : 'Runs once per confirmed change'}>
+            {rule.mode === 'state' ? 'keep state' : 'on change'}
+          </span>
+        )}
         <span class={`state-badge ${(rule.state || 'UNKNOWN').toLowerCase()}`}>
           {rule.state || 'UNKNOWN'}
         </span>
         <label class="chk">
           <input type="checkbox" checked={rule.enabled !== false}
-            onChange={(e) => change(rules.value.map((x, i) =>
+            onChange={(e) => saveRulesWithFeedback(rules.value.map((x, i) =>
               i === index ? { ...x, enabled: e.target.checked } : x))} />
           enabled
         </label>
-        <button class="danger" onClick={() => change(rules.value.filter((_, i) => i !== index))}>✕</button>
+        {rule.expression !== undefined && (
+          <>
+            <button class="rule-edit" onClick={onEdit}>Edit</button>
+            <button class="rule-copy" title="Duplicate" onClick={onDuplicate}>Copy</button>
+          </>
+        )}
+        <button class="danger" onClick={() => saveRulesWithFeedback(
+          rules.value.filter((_, i) => i !== index))}>✕</button>
       </div>
       <code class="rule-expression">{description}</code>
-      {rule.gpio_level && (
-        <div class="hint gpio-level-status">
-          {rule.restore_pending && rule.enabled !== false
-            ? 'Waiting to apply the current GPIO state to the inverter'
-            : 'GPIO level control — inverter settings recover after reconnection'}
-        </div>
-      )}
-      {rule.phase && (
-        <div class="rule-phase">
-          {rule.phase.replace(/_/g, ' ')}
-          {rule.remaining_s > 0 ? ` · ${rule.remaining_s} s left` : ''}
-          {rule.confirmed_state ? ` · confirmed ${rule.confirmed_state}` : ''}
-        </div>
+      {rule.phase && !rule.error && (
+        <div class={`rule-phase phase-${rule.phase.toLowerCase()}`}>{phaseText(rule)}</div>
       )}
       <div class="hint">
         {rule.hold_s ? `TRUE hold ${rule.hold_s} s · ` : ''}
@@ -218,8 +270,23 @@ function RuleRow({ rule, index, itemsByKey }) {
         {actions.join(' · ')}
       </div>
       {rule.last_error && <div class="rule-error">{rule.last_error}</div>}
+      {rule.error && (
+        <div class="rule-error">
+          Not running: {rule.error}. The rule is kept and is checked again every 10 s
+          (for example after adding a missing relay). Edit it to fix it or delete it.
+        </div>
+      )}
     </div>
   );
+}
+
+function limitsText(item) {
+  if (!item || item.platform !== 'number') return '';
+  const parts = [];
+  if (item.min !== undefined && item.max !== undefined)
+    parts.push(`${item.min}…${item.max}${item.uom ? ` ${item.uom}` : ''}`);
+  if (item.step) parts.push(`step ${item.step}`);
+  return parts.join(', ');
 }
 
 function ActionValue({ action, item, onChange }) {
@@ -251,10 +318,22 @@ function ActionValue({ action, item, onChange }) {
   return (
     <input type={item?.platform === 'number' ? 'number' : 'text'}
       min={item?.min} max={item?.max} step={item?.step}
-      placeholder={item?.uom ? `Value (${item.uom})` : 'Value'} value={action.value ?? ''}
+      title={limitsText(item)}
+      placeholder={item?.platform === 'time' ? 'HH:MM' : item?.uom ? `Value (${item.uom})` : 'Value'}
+      value={action.value ?? ''}
       onInput={(e) => onChange({ value: item?.platform === 'number' && e.target.value !== ''
         ? Number(e.target.value) : e.target.value })} />
   );
+}
+
+function groupItems(list) {
+  const groups = new Map();
+  for (const item of list) {
+    const group = item.group || 'Other';
+    if (!groups.has(group)) groups.set(group, []);
+    groups.get(group).push(item);
+  }
+  return [...groups.entries()];
 }
 
 function ActionEditor({ action, writableItems, onChange, onReplace, onDelete }) {
@@ -276,57 +355,204 @@ function ActionEditor({ action, writableItems, onChange, onReplace, onDelete }) 
       ) : (
         <select value={action.key || ''} onChange={(e) => onChange({ key: e.target.value, value: '' })}>
           <option value="">— parameter —</option>
-          {writableItems.map((it) => <option value={it.key}>{it.name || it.key}</option>)}
+          {action.key && !item && <option value={action.key}>{action.key} (not in this profile)</option>}
+          {groupItems(writableItems).map(([group, list]) => (
+            <optgroup label={group}>
+              {list.map((it) => <option value={it.key}>{it.name || it.key}</option>)}
+            </optgroup>
+          ))}
         </select>
       )}
       <ActionValue action={action} item={item} onChange={onChange} />
       <button class="danger" title="Delete action" onClick={onDelete}>✕</button>
+      {item?.platform === 'number' && <div class="hint action-limits">{limitsText(item)}</div>}
     </div>
   );
 }
 
 const blankAction = () => ({ type: 'device', id: '', on: true });
 
+// Names that mean the same on every Deye profile (resolved by the firmware
+// through the profile's energy-flow map).
+const COMMON_NAMES = [
+  { id: 'soc', name: 'Battery SOC', flow: 'soc', uom: '%' },
+  { id: 'pv_power', name: 'PV power', flow: 'pv', uom: 'W' },
+  { id: 'load_power', name: 'Load power', flow: 'load', uom: 'W' },
+  { id: 'grid_power', name: 'Grid power (+import / −export)', flow: 'grid', uom: 'W' },
+  { id: 'battery_power', name: 'Battery power', flow: 'battery', uom: 'W' },
+  { id: 'generator_power', name: 'Generator power', flow: 'generator', uom: 'W' },
+];
+const TIME_NAMES = [
+  { id: 'hour', name: 'Hour 0–23' },
+  { id: 'minute', name: 'Minute 0–59' },
+  { id: 'weekday', name: 'Weekday 1=Mon … 7=Sun' },
+];
+const KEYWORDS = new Set(['true', 'false', 'abs', 'min', 'max']);
+
+const blankForm = () => ({ name: '', mode: 'state', enabled: true, expression: '', hold: '',
+  release: '', cooldown: '', from: '', to: '', onTrue: [blankAction()], onFalse: [] });
+
+function formFromRule(rule) {
+  const clean = (list) => (list || []).map(({ inv, ...action }) => ({ ...action }));
+  return {
+    name: rule.name || '', mode: rule.mode || 'event', enabled: rule.enabled !== false,
+    expression: rule.expression || '',
+    hold: rule.hold_s ? String(rule.hold_s) : '', release: rule.release_s ? String(rule.release_s) : '',
+    cooldown: rule.cooldown_s ? String(rule.cooldown_s) : '',
+    from: rule.window?.from || '', to: rule.window?.to || '',
+    onTrue: clean(rule.on_true), onFalse: clean(rule.on_false),
+  };
+}
+
+function ruleFromForm(form) {
+  const number = (text) => (parseInt(text, 10) > 0 ? parseInt(text, 10) : 0);
+  return {
+    name: form.name.trim() || form.expression.trim(),
+    enabled: form.enabled !== false, mode: form.mode, expression: form.expression.trim(),
+    on_true: form.onTrue, on_false: form.onFalse,
+    ...(number(form.hold) ? { hold_s: number(form.hold) } : {}),
+    ...(number(form.release) ? { release_s: number(form.release) } : {}),
+    ...(number(form.cooldown) ? { cooldown_s: number(form.cooldown) } : {}),
+    ...(form.from && form.to ? { window: { from: form.from, to: form.to } } : {}),
+  };
+}
+
+// Ready-made starting points; actions referring to missing parameters are
+// dropped, relay actions use the first configured relay.
+function templates(writableKeys) {
+  const relay = devices.value[0]?.id || '';
+  const write = (key, value) => (writableKeys.has(key) ? [{ type: 'write', key, value }] : []);
+  return [
+    { label: 'Boiler from PV surplus', form: { ...blankForm(), name: 'Boiler from PV surplus',
+      expression: 'pv_power - load_power > 1500', hold: '120', release: '60',
+      onTrue: [{ type: 'device', id: relay, on: true }],
+      onFalse: [{ type: 'device', id: relay, on: false }] } },
+    { label: 'Shed load at low SOC', form: { ...blankForm(), name: 'Shed load at low SOC',
+      expression: 'soc < 25', hold: '60', release: '300',
+      onTrue: [{ type: 'device', id: relay, on: false }],
+      onFalse: [{ type: 'device', id: relay, on: true }] } },
+    { label: 'Night grid charging', form: { ...blankForm(), name: 'Night grid charging',
+      expression: 'soc < 60', from: '23:00', to: '07:00',
+      onTrue: write('battery_grid_charging_switch', true),
+      onFalse: write('battery_grid_charging_switch', false) } },
+    { label: 'Daytime peak shaving', form: { ...blankForm(), name: 'Daytime peak shaving',
+      expression: 'true', from: '07:00', to: '23:00',
+      onTrue: write('grid_peak_shaving_switch', true),
+      onFalse: write('grid_peak_shaving_switch', false) } },
+  ];
+}
+
+function DryRun({ result }) {
+  if (!result) return null;
+  if (result.error) return <div class="rule-error">{result.error}</div>;
+  return (
+    <div class="dry-run">
+      <strong>The rule is valid. Its actions would do:</strong>
+      {result.actions.map((a) => {
+        const now = a.current === undefined ? 'current value unknown'
+          : `now ${typeof a.current === 'boolean' ? (a.current ? 'ON' : 'OFF') : a.current}`;
+        const target = a.type === 'device'
+          ? `relay ${a.id} → ${a.on ? 'ON' : 'OFF'}`
+          : `${a.name || a.key} = ${JSON.stringify(a.value)}${a.uom ? ` ${a.uom}` : ''}` +
+            (a.raw ? ` (register ${a.register} ← ${a.raw.join(', ')})` : '');
+        const change = a.changes === false || (a.current !== undefined && a.type === 'write' &&
+          String(a.current) === String(a.value)) ? ' · already set' : '';
+        return <div class="dry-run-row">{a.branch === 'true' ? 'TRUE' : 'FALSE'}: {target} · {now}{change}</div>;
+      })}
+      <div class="hint">Nothing was written. Values are checked against this inverter profile.</div>
+    </div>
+  );
+}
+
 function RuleEditor() {
-  const blank = { name: '', expression: '', hold: '', release: '', cooldown: '', from: '', to: '',
-    onTrue: [blankAction()], onFalse: [] };
-  const [form, setForm] = useState(blank);
+  const [form, setForm] = useState(blankForm());
+  const [editIndex, setEditIndex] = useState(null);
   const [preview, setPreview] = useState(null);
+  const [dryRun, setDryRun] = useState(null);
   const [cursor, setCursor] = useState(0);
   const [showSuggestions, setShowSuggestions] = useState(false);
   const [activeSuggestion, setActiveSuggestion] = useState(0);
   const [reading, setReading] = useState(false);
   const editor = useRef(null);
+  const formTop = useRef(null);
 
   const allItems = items.value?.items || [];
+  const flow = items.value?.flow || {};
   const itemsByKey = Object.fromEntries(allItems.map((item) => [item.key, item]));
   const writableItems = allItems.filter((item) => item.writable);
-  const sensorItems = allItems.filter((item) => !item.writable &&
-    (item.platform === 'sensor' || item.platform === 'binary_sensor') &&
-    item.group !== 'Info' && !/^Battery \d+$/.test(item.group || ''));
+  const writableKeys = new Set(writableItems.map((item) => item.key));
+  const commonNames = COMMON_NAMES.filter((name) => (flow[name.flow] || []).length);
+  const commonById = Object.fromEntries(commonNames.map((name) => [name.id, name]));
+
+  function commonValue(name) {
+    const keys = flow[name.flow] || [];
+    let sum = 0;
+    for (const key of keys) {
+      const value = values.value[key];
+      if (typeof value !== 'number') return undefined;
+      sum += value;
+    }
+    return Math.round(sum * 100) / 100;
+  }
+
+  // Candidates, best first: common names, GPIO inputs, live readings, then
+  // settings and diagnostics (shown only when they match the typed text).
+  const isPack = (item) => /^Battery \d+$/.test(item.group || '');
+  const candidates = [
+    ...commonNames.map((n) => ({ id: n.id, name: n.name, group: 'Any Deye', rank: 0 })),
+    ...inputs.value.map((input) => ({ id: input.id, name: input.name, group: 'GPIO', rank: 1 })),
+    ...TIME_NAMES.map((t) => ({ id: t.id, name: t.name, group: 'Time', rank: 2 })),
+    ...allItems.filter((item) => !item.writable && item.group !== 'Info' && !isPack(item))
+      .map((item) => ({ id: item.key, name: item.name || item.key, group: item.group, rank: 3 })),
+    ...allItems.filter((item) => item.writable)
+      .map((item) => ({ id: item.key, name: item.name || item.key, group: `Setting · ${item.group}`, rank: 4 })),
+    ...allItems.filter((item) => !item.writable && (item.group === 'Info' || isPack(item)))
+      .map((item) => ({ id: item.key, name: item.name || item.key, group: item.group, rank: 5 })),
+  ];
   const beforeCursor = form.expression.slice(0, cursor);
   const tokenMatch = beforeCursor.match(/[A-Za-z_][A-Za-z0-9_]*$/);
   const token = tokenMatch?.[0] || '';
   const query = token.toLowerCase();
-  const suggestions = [
-    ...sensorItems.map((item) => ({ id: item.key, name: item.name || item.key, uom: item.uom,
-      value: values.value[item.key] })),
-    ...inputs.value.map((input) => ({ id: input.id, name: input.name,
-      value: input.known ? input.state : undefined })),
-  ].filter((item, index, list) =>
-    (!query || item.id.toLowerCase().includes(query) || item.name.toLowerCase().includes(query)) &&
-    list.findIndex((x) => x.id === item.id) === index).slice(0, 12);
-  const referenced = [...new Set(form.expression.match(/[A-Za-z_][A-Za-z0-9_]*/g) || [])]
-    .filter((id) => itemsByKey[id] || inputs.value.some((input) => input.id === id));
+  const seen = new Set();
+  const suggestions = candidates
+    .filter((c) => {
+      if (seen.has(c.id)) return false;
+      seen.add(c.id);
+      if (!query) return c.rank <= 3;
+      return c.id.toLowerCase().includes(query) || c.name.toLowerCase().includes(query) ||
+        (c.group || '').toLowerCase().includes(query);
+    })
+    .map((c) => ({ ...c, starts: c.id.toLowerCase().startsWith(query) ||
+      c.name.toLowerCase().startsWith(query) ? 0 : 1 }))
+    .sort((a, b) => a.starts - b.starts || a.rank - b.rank)
+    .slice(0, 30);
+  const names = [...new Set(form.expression
+    .replace(/"[^"]*"|'[^']*'/g, ' ')
+    .match(/[A-Za-z_][A-Za-z0-9_]*/g) || [])].filter((id) => !KEYWORDS.has(id));
+  const referenced = names.filter((id) => itemsByKey[id] || commonById[id] ||
+    inputs.value.some((input) => input.id === id) || TIME_NAMES.some((t) => t.id === id));
 
   function valueLabel(id) {
     const input = inputs.value.find((x) => x.id === id);
     if (input) return input.known ? (input.state ? 'ACTIVE' : 'INACTIVE') : 'no data';
+    if (TIME_NAMES.some((t) => t.id === id)) return 'gateway clock';
+    if (commonById[id]) {
+      const value = commonValue(commonById[id]);
+      return value === undefined ? 'no data' : `${value} ${commonById[id].uom}`;
+    }
     const value = values.value[id];
     if (value === undefined || value === null) return 'no data';
     const uom = itemsByKey[id]?.uom;
     return `${value}${uom ? ` ${uom}` : ''}`;
   }
+
+  // While the editor shows values, poll their groups like the Inverter tab does.
+  const groupsKey = [...new Set(referenced.map((id) => itemsByKey[id]?.group).filter(Boolean))]
+    .sort().join('|');
+  useEffect(() => {
+    setSubscriptions(currentInv.value, groupsKey ? groupsKey.split('|') : []);
+  }, [groupsKey, currentInv.value]);
+  useEffect(() => () => setSubscriptions(currentInv.value, []), []);
 
   useEffect(() => setActiveSuggestion(0), [token]);
 
@@ -352,6 +578,8 @@ function RuleEditor() {
     }, 280);
     return () => { active = false; clearTimeout(timer); };
   }, [form.expression, currentInv.value, values.value, inputs.value]);
+
+  useEffect(() => setDryRun(null), [form]);
 
   function insertSuggestion(id) {
     const start = cursor - token.length;
@@ -387,8 +615,9 @@ function RuleEditor() {
   }
 
   async function readReferenced() {
-    const keys = referenced.filter((id) => itemsByKey[id]);
-    if (!keys.length) return toast('GPIO inputs update automatically; no Modbus values to read');
+    const keys = [...new Set(referenced.flatMap((id) =>
+      (itemsByKey[id] ? [id] : commonById[id] ? flow[commonById[id].flow] || [] : [])))];
+    if (!keys.length) return toast('GPIO inputs and the clock update automatically; nothing to read');
     setReading(true);
     try {
       await requestRead(currentInv.value, keys);
@@ -402,46 +631,102 @@ function RuleEditor() {
       i === index ? (replace ? patch : { ...action, ...patch }) : action) });
   }
 
-  async function add() {
+  function load(next, index = null) {
+    setForm(next);
+    setEditIndex(index);
+    setPreview(null);
+    setShowSuggestions(false);
+    formTop.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+
+  function cancel() {
+    load(blankForm());
+  }
+
+  async function checkActions() {
+    if (!form.expression.trim()) return toast('Expression is required', false);
+    try {
+      setDryRun(await validateRule(ruleFromForm(form)));
+    } catch (e) {
+      setDryRun({ error: e.message });
+    }
+  }
+
+  async function save() {
     if (!form.expression.trim()) return toast('Expression is required', false);
     if (preview?.state === 'ERROR') return toast(preview.error, false);
-    const rule = {
-      name: form.name.trim() || form.expression,
-      enabled: true, inv: currentInv.value, expression: form.expression.trim(),
-      on_true: form.onTrue, on_false: form.onFalse,
-      ...(parseInt(form.hold, 10) > 0 ? { hold_s: parseInt(form.hold, 10) } : {}),
-      ...(parseInt(form.release, 10) > 0 ? { release_s: parseInt(form.release, 10) } : {}),
-      ...(parseInt(form.cooldown, 10) > 0 ? { cooldown_s: parseInt(form.cooldown, 10) } : {}),
-      ...(form.from && form.to ? { window: { from: form.from, to: form.to } } : {}),
-    };
-    try {
-      await saveRules([...rules.value, rule]);
-      setForm(blank);
+    const rule = ruleFromForm(form);
+    const editing = editIndex !== null && editIndex < rules.value.length;
+    const next = editing
+      ? rules.value.map((existing, i) => (i === editIndex ? rule : existing))
+      : [...rules.value, rule];
+    const saved = await saveRulesWithFeedback(next, editing ? 'Rule updated.'
+      : form.mode === 'state'
+        ? 'Rule saved. The current state is applied as soon as it is confirmed.'
+        : 'Rule saved. No action runs on the initial reading.');
+    if (saved) {
+      setForm(blankForm());
+      setEditIndex(null);
       setPreview(null);
-      toast('Rule saved. No action runs on the initial reading.');
-    } catch (e) { toast(e.message, false); }
+    }
   }
+
+  const strip = (rule) => Object.fromEntries(Object.entries(rule)
+    .filter(([key]) => !RUNTIME_FIELDS.includes(key)));
 
   return (
     <div class="card">
       <h3>Automation rules</h3>
+      <div class="hint">
+        Clock for windows and hour/weekday: {{
+          ntp: 'internet time (NTP)', inverter: 'inverter clock (no internet time)',
+          none: 'not available — time-based rules stay UNKNOWN',
+        }[status.value?.time_source] || 'unknown'}.
+      </div>
       {rules.value.map((rule, index) => (
-        <RuleRow rule={rule} index={index} itemsByKey={itemsByKey} />
+        <RuleRow rule={rule} index={index} itemsByKey={itemsByKey} editing={index === editIndex}
+          onEdit={() => load(formFromRule(strip(rule)), index)}
+          onDuplicate={() => load({ ...formFromRule(strip(rule)), name: `${rule.name} (copy)` })} />
       ))}
       {rules.value.length === 0 && <div class="hint">No rules yet.</div>}
 
-      <h4>New expression rule</h4>
+      <h4 ref={formTop}>{editIndex !== null ? `Edit rule: ${rules.value[editIndex]?.name || ''}`
+        : 'New expression rule'}</h4>
       {allItems.length === 0 && (
         <div class="banner">
           No inverter profile is loaded. Select deye_p3 or deye_hybrid in System;
           automation editing will then work even while the inverter is offline.
         </div>
       )}
+      {editIndex === null && (
+        <div class="templates">
+          <span class="hint">Start from a template:</span>
+          {templates(writableKeys).map((t) => (
+            <button class="template" onClick={() => load(t.form)}>{t.label}</button>
+          ))}
+        </div>
+      )}
       <input class="rule-name" placeholder="Name (optional)" value={form.name}
         onInput={(e) => setForm({ ...form, name: e.target.value })} />
+      <div class="mode-select">
+        <label class="chk">
+          <input type="radio" name="rule-mode" checked={form.mode === 'state'}
+            onChange={() => setForm({ ...form, mode: 'state' })} />
+          <span><strong>Keep state</strong> (recommended) — while the condition is TRUE the
+            TRUE actions describe the desired state, otherwise the FALSE actions. Applied after
+            boot, after the inverter reconnects, after errors (retry 5 s → 15 s → 1 min → 5 min)
+            and every 5 minutes.</span>
+        </label>
+        <label class="chk">
+          <input type="radio" name="rule-mode" checked={form.mode === 'event'}
+            onChange={() => setForm({ ...form, mode: 'event' })} />
+          <span><strong>On change only</strong> — actions run once when the condition changes;
+            the state at boot is only remembered; failed actions are not retried.</span>
+        </label>
+      </div>
       <div class="expression-wrap">
         <textarea ref={editor} class="expression-input" rows="3" spellcheck={false}
-          placeholder="battery_sensor < 30 && (!grid_binary_sensor || gpio_4)"
+          placeholder="soc < 30 && (pv_power - load_power < 500 || gpio_4)"
           value={form.expression}
           onInput={(e) => {
             setForm({ ...form, expression: e.target.value });
@@ -460,7 +745,8 @@ function RuleEditor() {
                 aria-selected={index === activeSuggestion}
                 onMouseEnter={() => setActiveSuggestion(index)}
                 onMouseDown={(e) => { e.preventDefault(); insertSuggestion(suggestion.id); }}>
-                <span>{suggestion.name}</span><code>{suggestion.id}</code>
+                <span>{suggestion.name}<em class="suggestion-group">{suggestion.group}</em></span>
+                <code>{suggestion.id}</code>
                 <small>{valueLabel(suggestion.id)}</small>
               </button>
             ))}
@@ -481,7 +767,9 @@ function RuleEditor() {
           </div>
           {referenced.map((id) => (
             <div class="referenced-row">
-              <span>{itemsByKey[id]?.name || inputs.value.find((input) => input.id === id)?.name || id}
+              <span>{itemsByKey[id]?.name || commonById[id]?.name ||
+                inputs.value.find((input) => input.id === id)?.name ||
+                TIME_NAMES.find((t) => t.id === id)?.name || id}
                 <code>{id}</code>
               </span>
               <strong>{valueLabel(id)}</strong>
@@ -491,13 +779,18 @@ function RuleEditor() {
       )}
       {preview?.error && <div class="rule-error">{preview.error}</div>}
       <div class="hint expression-help">
-        Names, numbers, "strings", true/false, parentheses, !, &&, ||, ==, !=, &lt;, &lt;=, &gt;, &gt;=.
+        Names, numbers, "strings", true/false, ( ), !, &&, ||, ==, !=, &lt;, &lt;=, &gt;, &gt;=,
+        + − * /, abs(x), min(a, b), max(a, b). Common names work on any Deye: soc, pv_power,
+        load_power, grid_power, battery_power; time: hour, minute, weekday.
+        Example: <code>pv_power - load_power &gt; 1500 &amp;&amp; soc &gt; 60</code>.
         UNKNOWN never triggers an action.
       </div>
 
       {['onTrue', 'onFalse'].map((branch) => (
         <div class="action-group">
-          <h4>{branch === 'onTrue' ? 'When condition becomes TRUE' : 'When condition becomes FALSE'}</h4>
+          <h4>{form.mode === 'state'
+            ? (branch === 'onTrue' ? 'While the condition is TRUE' : 'While the condition is FALSE')
+            : (branch === 'onTrue' ? 'When condition becomes TRUE' : 'When condition becomes FALSE')}</h4>
           {form[branch].map((action, index) => (
             <ActionEditor action={action} writableItems={writableItems}
               onChange={(patch) => setAction(branch, index, patch)}
@@ -524,15 +817,20 @@ function RuleEditor() {
           onInput={(e) => setForm({ ...form, from: e.target.value })} />
         <input type="time" title="Window end" value={form.to}
           onInput={(e) => setForm({ ...form, to: e.target.value })} />
-        <button class="save" onClick={add}>Save rule</button>
       </div>
+      <div class="rule-buttons">
+        <button class="check-actions" onClick={checkActions}>Check actions</button>
+        {editIndex !== null && <button onClick={cancel}>Cancel editing</button>}
+        <button class="save" onClick={save}>{editIndex !== null ? 'Save changes' : 'Save rule'}</button>
+      </div>
+      <DryRun result={dryRun} />
       <div class="hint">
-        Actions run only after confirmed state changes. TRUE/FALSE holds reject flapping;
-        cooldown postpones the next run and keeps only the latest state. An unconfirmed TRUE
-        never triggers on_false. Multiple actions stop at the first error.
-        {' '}GPIO-only conditions with inverter writes also apply the current level after startup
-        and reconnection. Recovery retries inverter writes after at least 5 seconds and respects
-        longer cooldowns; relay actions are not repeated.
+        TRUE/FALSE holds require the condition to stay stable before it counts, so short
+        spikes are ignored. Cooldown is the minimum pause between action runs. Outside the
+        time window the condition is FALSE; without a clock it is UNKNOWN.
+        UNKNOWN (no fresh data) never runs actions and keeps the last applied state.
+        Values older than three poll intervals (at least 30 s) count as UNKNOWN.
+        Multiple actions run in order and stop at the first error.
       </div>
     </div>
   );

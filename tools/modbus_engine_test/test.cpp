@@ -482,7 +482,7 @@ void xSemaphoreGive(SemaphoreHandle_t mutex) {
   mutex->locked = false;
 }
 
-bool Profile::load(const char* profileName, uint8_t modelVariant) {
+bool Profile::load(const char* profileName, uint8_t modelVariant, const std::vector<String>*) {
   if (!loadProfiles) return false;
   profileLoads.emplace_back(profileName, modelVariant);
   name = profileName;

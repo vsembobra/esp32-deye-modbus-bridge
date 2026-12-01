@@ -1,41 +1,41 @@
-# Deye Modbus Gateway для ESP32
+# Deye Modbus Gateway for ESP32
 
-Локальный шлюз между инвертором с Modbus RTU / RS485 и Home Assistant.
-ESP32 подключается к роутеру по Wi-Fi и принимает запросы **Modbus TCP
-на порту 502**. Доступны две прошивки: **ESP32-C3 Lite** и **ESP32-S3 Full**.
+A local gateway between an inverter with Modbus RTU / RS485 and Home Assistant.
+The ESP32 connects to the router over Wi-Fi and accepts **Modbus TCP requests
+on port 502**. Two firmware builds are available: **ESP32-C3 Lite** and **ESP32-S3 Full**.
 
 ```text
 Home Assistant / ha-solarman
-          │ Modbus TCP :502, локальная сеть Wi-Fi
+          │ Modbus TCP :502, local Wi-Fi network
        ESP32
-          │ UART → преобразователь RS485
-       Инвертор
+          │ UART → RS485 converter
+       Inverter
 ```
 
-## Какую версию выбрать
+## Which version to choose
 
-| Возможность | ESP32-C3 Lite | ESP32-S3 Full |
+| Feature | ESP32-C3 Lite | ESP32-S3 Full |
 |---|---|---|
-| Память платы | 4 МБ flash | От 8 МБ flash + 8 МБ octal PSRAM, например N8R8/N16R8 |
-| Modbus TCP :502 для HA | Да | Да |
-| Настройка Wi-Fi | Captive portal: только сеть и пароль | Captive portal и раздел «Система» |
-| Панель инвертора в браузере | — | Показания, потоки энергии, настройки, ручной выбор типа |
-| Локальные автоматизации | — | Выражения, GPIO, реле, запись в инвертор |
-| Выбор GPIO RS485 | TX/RX/DE/RE в скрипте перед сборкой | TX/RX и общий DE/RE в веб-интерфейсе |
-| Обновление | По USB через скрипт | По USB через скрипт |
+| Board memory | 4 MB flash | 8 MB flash or more + 8 MB octal PSRAM, e.g. N8R8/N16R8 |
+| Modbus TCP :502 for HA | Yes | Yes |
+| Wi-Fi setup | Captive portal: network and password only | Captive portal and the "System" tab |
+| Inverter panel in the browser | — | Readings, energy flows, settings, manual type selection |
+| Local automations | — | Expressions, GPIO, relays, writes to the inverter |
+| RS485 GPIO selection | TX/RX/DE/RE in the script before the build | TX/RX and shared DE/RE in the web interface |
+| Updates | Over USB via the script | Over the network (web interface or `flash.py --ota`) and over USB |
 
-Lite работает логгером для Home Assistant. В ней нет основной веб-панели,
-локальных правил, ESPHome Native API или загрузки прошивки через портал.
-Full самостоятельно читает инвертор и выполняет автоматизации;
-подробности — в [руководстве Full](GATEWAY.md).
+Lite works as a logger for Home Assistant. It has no main web panel,
+no local rules, no ESPHome Native API and no firmware upload through the portal.
+Full reads the inverter on its own and runs automations;
+details are in the [Full guide](GATEWAY.md).
 
-## Быстрый запуск
+## Quick start
 
-Нужны Python 3.11, USB-кабель с передачей данных и преобразователь RS485
-с UART, совместимым с уровнями 3,3 В ESP32. При первой сборке нужен интернет
-для загрузки инструментов и библиотек.
+You need Python 3.11, a USB cable that carries data, and an RS485 converter
+whose UART is compatible with the ESP32's 3.3 V levels. The first build needs
+internet access to download tools and libraries.
 
-Из корня проекта:
+From the project root:
 
 ```bash
 python3 -m venv .venv-flasher
@@ -44,172 +44,187 @@ python -m pip install -r requirements-flasher.txt
 python flash.py
 ```
 
-В Windows активируйте окружение командой `.venv-flasher\Scripts\activate`.
-ESPHome закреплён на **2024.12.4**, с которой проверен captive portal C3.
+On Windows, activate the environment with `.venv-flasher\Scripts\activate`.
+ESPHome is pinned to **2024.12.4**, the version the C3 captive portal was tested with.
 
-Скрипт предлагает выбрать контроллер, прошивку, GPIO для Lite, скорость RS485,
-режим установки и USB-порт. Затем собирает прошивку, проверяет чип и разметку,
-показывает адреса записи и запрашивает подтверждение.
+The script asks you to choose the controller, the firmware, the GPIOs for Lite, the RS485 baud rate,
+the install mode and the USB port. It then builds the firmware, checks the chip and the partition layout,
+shows the write addresses and asks for confirmation.
 
-- **install** — первая установка на новую плату или переход с другой прошивки.
-  Для Full заменяет файловую систему с настройками, профилями и интерфейсом.
-- **update** — обновление нашей прошивки с сохранением настроек при совместимой
-  разметке. Full записывает только приложение.
+- **install** — first installation on a new board or switching from another firmware.
+  For Full it replaces the file system with settings, profiles and the interface.
+- **update** — updates our firmware while keeping the settings if the partition layout
+  is compatible. Full writes the application; from the old layout (without a second slot)
+  the script migrates once to the OTA layout and carries over the settings and rules.
 
-Все параметры и режимы описаны в [инструкции по прошивке](docs/FLASHING.md).
+After that, Full is updated over the network: **System → Firmware** in the web interface or
+`python flash.py --firmware full --ota <gateway IP>`. If the new firmware fails to
+start, the gateway rolls back to the previous one on its own.
 
-## RS485 и GPIO
+All options and modes are described in the [flashing guide](docs/FLASHING.md).
 
-| Сигнал преобразователя | C3 Lite по умолчанию | S3 Full по умолчанию |
+## RS485 and GPIO
+
+| Converter signal | C3 Lite default | S3 Full default |
 |---|---|---|
 | DI ← TX | GPIO6 | GPIO17 |
 | RO → RX | GPIO7 | GPIO18 |
-| DE + /RE, общий RSE | GPIO5 | GPIO8 |
-| Скорость UART | 9600 бод | 9600 бод |
+| DE + /RE, shared RSE | GPIO5 | GPIO8 |
+| UART baud rate | 9600 baud | 9600 baud |
 
-Соедините GND платы и преобразователя; A/B преобразователя подключите к RS485
-инвертора. Скорость и Modbus-адрес должны соответствовать настройкам инвертора.
-У нескольких устройств на одной шине должны быть разные адреса.
-Входы UART ESP32 подключаются к DI/RO преобразователя, а не к A/B.
+Connect the GND of the board and the converter; wire the converter's A/B to the inverter's
+RS485. The baud rate and Modbus address must match the inverter settings.
+Several devices on the same bus must have different addresses.
+The ESP32 UART pins connect to the converter's DI/RO, not to A/B.
 
-Пример первой установки Lite с отдельными DE и /RE:
+Example of a first Lite installation with separate DE and /RE:
 
 ```bash
 python flash.py --chip esp32c3 --firmware lite \
   --tx 6 --rx 7 --de 5 --re 4 --baud 9600 --mode install
 ```
 
-Для общего DE + /RE используйте `--de 5 --re same`, для автоматического
-направления — `--de none --re none`. Ножки также выбираются в меню.
-Скрипт проверяет конфликты сигналов и запрещённые для C3-конфигурации GPIO.
+For a shared DE + /RE use `--de 5 --re same`; for automatic
+direction control use `--de none --re none`. Pins can also be chosen in the menu.
+The script checks for signal conflicts and GPIOs that are not allowed in the C3 configuration.
 
-## Настройка Wi-Fi
+## Wi-Fi setup
 
-После первой установки подключитесь к точке доступа платы:
+After the first installation, connect to the board's access point:
 
-| Прошивка | Сеть настройки | Пароль |
+| Firmware | Setup network | Password |
 |---|---|---|
 | C3 Lite | `Modbus-Bridge-C3-Setup` | `12741274` |
 | S3 Full | `Deye-Gateway-Setup` | `12741274` |
 
-Откройте captive portal или `http://192.168.4.1/`. В Lite выберите роутер
-и введите пароль; в Full задайте Wi-Fi в разделе «Система».
-Сеть сохраняется на устройстве. Новый адрес ESP32 можно найти в списке
-клиентов роутера.
+Open the captive portal or `http://192.168.4.1/`. In Lite, choose your router
+and enter its password; in Full, set up Wi-Fi in the "System" tab.
+The network is stored on the device. The ESP32's new address can be found in the router's
+client list.
+
+The Full web interface is protected by a login. On first start, sign in as
+**admin / admin** — the gateway immediately asks you to set your own user name and password (at least
+8 characters); until then the other sections are unavailable. The password is changed in
+"System → Account"; changing the password ends the sessions in all other browsers.
+If you forget the password, hold the **BOOT** button on the running board for 10 seconds;
+the login is reset to admin/admin (settings and rules are not lost). Modbus TCP :502
+for Home Assistant has no authentication — that is how the protocol itself works.
 
 ## Home Assistant / ha-solarman
 
-Добавьте [ha-solarman](https://github.com/davidrapan/ha-solarman) и укажите:
+Add [ha-solarman](https://github.com/davidrapan/ha-solarman) and set:
 
-| Параметр | Значение |
+| Parameter | Value |
 |---|---|
-| Host / IP | IP ESP32 в сети роутера |
+| Host / IP | The ESP32's IP on the router network |
 | Port | **502** |
 | Transport | **Modbus TCP** (`modbus_tcp`) |
-| Profile | `Auto` или профиль вашей модели инвертора |
-| Modbus Slave ID | Адрес инвертора на RS485, обычно `1` |
+| Profile | `Auto` or the profile for your inverter model |
+| Modbus Slave ID | The inverter's RS485 address, usually `1` |
 
-Выбирайте **Modbus TCP**: транспорт `TCP` использует обёртку Solarman-логгера.
-Наши прошивки работают как обычный мост Modbus TCP → RTU.
-В Full инвертор с этим Slave ID должен быть добавлен в разделе «Система»;
-TCP-сервер доступен на Wi-Fi-адресе в сети роутера.
+Choose **Modbus TCP**: the `TCP` transport uses the Solarman logger wrapper.
+Our firmware works as a plain Modbus TCP → RTU bridge.
+In Full, the inverter with this Slave ID must be added in the "System" tab;
+the TCP server is available on the Wi-Fi address on the router network.
 
-## Трёхфазные Deye LV/HV
+## Three-phase Deye LV/HV
 
-В Full тип инвертора выбирается **один раз вручную** в разделе «Система»:
-**Deye — single-phase**, **Deye — 3-phase LV** или **Deye — 3-phase HV**.
-Профиль и LV/HV-вариант сохраняются отдельно для каждого адреса на шине.
+In Full, the inverter type is chosen **once, manually** in the "System" tab:
+**Deye — single-phase**, **Deye — 3-phase LV** or **Deye — 3-phase HV**.
+One Full gateway serves one inverter; its profile and LV/HV variant
+are stored in the settings.
 
-Вариант задаёт коэффициенты показаний, составные счётчики энергии, диапазоны
-и шаги настроек. При запуске загружается сохранённый профиль, даже если
-инвертор ещё выключен. Автоматической смены типа при запуске, восстановлении
-связи или во время работы нет.
+The variant defines the reading scale factors, composite energy counters, and the ranges
+and steps of settings. On startup the saved profile is loaded, even if
+the inverter is still off. There is no automatic type change on startup, when the connection
+is restored, or during operation.
 
-При открытии меню шлюз читает регистр типа `0` и показывает **Recommended**.
-**Use recommendation** переносит рекомендацию в форму; **Save and reboot**
-сохраняет выбор. При отсутствии ответа можно выбрать тип самостоятельно;
-**Check again** повторяет проверку с сохранёнными параметрами RS485.
+When the menu is opened, the gateway reads type register `0` and shows **Recommended**.
+**Use recommendation** copies the recommendation into the form; **Save and reboot**
+saves the choice. If there is no response, you can choose the type yourself;
+**Check again** repeats the check with the saved RS485 parameters.
 
-Старые настройки `Auto` и `deye_p3` без явного LV/HV требуют одного ручного
-выбора после обновления. Старый явно выбранный однофазный профиль сохраняется.
-После замены инвертора выберите подходящий тип и сохраните настройки.
+Old `Auto` and `deye_p3` settings without an explicit LV/HV require one manual
+selection after the update. An old, explicitly selected single-phase profile is kept.
+After replacing the inverter, choose the matching type and save the settings. Even before
+saving, "System" shows which automation rules will stop working
+with the new type (parameter missing, value out of range or not a multiple of the step).
+Rules refer to parameters by name, not by register, so settings shared across
+Deye lines (for example, grid peak shaving) carry over automatically.
 
-Новый интерфейс и коэффициенты входят в приложение: достаточно режима
-**update**, LittleFS с настройками и автоматизациями перезаписывать не требуется.
-При добавлении нового инвертора сначала выберите его тип в меню.
+The new interface and scale factors are part of the application: the **update**
+mode is enough; LittleFS with settings and automations does not need to be overwritten.
+When adding a new inverter, first choose its type in the menu.
 
-TCP-мост передаёт исходные регистры; при работе через HA коэффициенты выбирает
-ha-solarman. Lite не содержит собственных профилей. Совместимость зависит от
-Modbus-карты конкретной модели. Проверки LV/HV выполнены на уровне кода,
-профилей и сборки; работа Full с физическим HV-инвертором ещё не проверена.
-Выбор `Auto` в самой интеграции HA работает независимо от ручного выбора в Full.
+The TCP bridge passes raw registers through; when working via HA, the scale factors are chosen by
+ha-solarman. Lite contains no profiles of its own. Compatibility depends on
+the Modbus map of the specific model. LV/HV has been verified at the level of code,
+profiles and the build; Full has not yet been tested with a physical HV inverter.
+Choosing `Auto` in the HA integration itself works independently of the manual selection in Full.
 
-## Управление по уровню GPIO
+## Control by GPIO level
 
-В Full создайте вход в **Automation → GPIO inputs**, затем правило с условием,
-например `gpio_4`, и действиями **Inverter parameter** для TRUE и FALSE.
-У правил, чьи условия состоят только из GPIO, нужные параметры применяются
-также после запуска и восстановления связи — повторно переключать вход не нужно.
+In Full, create an input in **Automation → GPIO inputs**, then a rule with a condition
+such as `gpio_4`, the **Keep state** mode and **Inverter parameter** actions
+for TRUE and FALSE. The required value is applied after startup, after the
+connection is restored and after a write error — there is no need to toggle the input again.
+If the GPIO changed while the gateway was off, its current stable
+state is applied. To restore the value, define the FALSE actions explicitly.
 
-Если GPIO менялся во время отключения, применяется его текущее устойчивое
-состояние. Задержки TRUE/FALSE и cooldown учитываются; ошибка записи повторяется
-не чаще раза в 5 секунд и с учётом более длинного cooldown. Релейные действия
-при восстановлении повторно не проигрываются. В интерфейсе показывается ожидание
-применения. Для возвратного режима задайте действия FALSE явно.
+The **Keep state** mode also works with readings (SOC, power): the rule
+maintains the required state and re-checks it every 5 minutes. The
+**On change only** mode runs the actions once when the condition changes. To
+set up rules, a manually selected profile is enough — the inverter does not
+need to be on. Details are in the [Full guide](GATEWAY.md).
 
-Правила с SOC/мощностью и смешанными условиями GPIO + показания сохраняют работу
-по переходам условия. Неизвестный GPIO, неактивное временное окно и отключённое
-правило блокируют применение. Для настройки параметров достаточно вручную
-выбранного профиля — включённый инвертор не требуется.
+## Development and checks
 
-## Разработка и проверки
-
-Сборка без USB и без записи на плату:
+Build without USB and without writing to the board:
 
 ```bash
 python flash.py --chip esp32c3 --firmware lite --build-only
 python flash.py --chip esp32s3 --firmware full --build-only
 ```
 
-После первой сборки Full, которая устанавливает ArduinoJson, запустите тесты.
-Нужны C++17-компилятор (`clang++` или переменная `CXX`) и Node.js для проверки
-JavaScript страницы Wi-Fi.
+After the first Full build, which installs ArduinoJson, run the tests.
+You need a C++17 compiler (`clang++` or the `CXX` variable) and Node.js to check
+the JavaScript of the Wi-Fi page.
 
 ```bash
 python tools/run_host_tests.py
 python tools/verify_profiles.py
 ```
 
-Проверки охватывают транспорт Modbus, движок RTU, выражения и автоматизации,
-загрузку LV/HV-профилей, кодирование настроек, восстановление правил,
-скрипт прошивки и captive portal.
+The checks cover the Modbus transport, the RTU engine, expressions and automations,
+loading LV/HV profiles, settings encoding, rule recovery,
+the flashing script and the captive portal.
 
-Команда `npm ci && npm run build` из `web/` обновляет собранный интерфейс
-в `firmware/data/www/`. Генерация профилей и встроенных LV/HV-вариантов описана
-в [формате профилей](docs/PROFILE_FORMAT.md).
+Running `npm ci && npm run build` in `web/` updates the built interface
+in `firmware/data/www/`. Generating profiles and the built-in LV/HV variants is described
+in the [profile format](docs/PROFILE_FORMAT.md).
 
-## Файлы и документация
+## Files and documentation
 
-| Путь | Назначение |
+| Path | Purpose |
 |---|---|
-| `flash.py`, `tools/flash_*.py` | Выбор, сборка и запись прошивки по USB |
-| `firmware-lite-c3.yaml` | Минимальная C3-прошивка |
-| `firmware/src/` | Самостоятельная S3 Full |
-| `firmware/data/` | Профили и собранный интерфейс Full |
-| `web/` | Исходники интерфейса Preact |
-| `components/` | ESPHome-компоненты Modbus и captive portal |
-| `reference/solarman/` | Определения и справочный код ha-solarman |
-| `tools/` | Конвертеры, диагностика и тесты |
+| `flash.py`, `tools/flash_*.py` | Selecting, building and writing firmware over USB |
+| `firmware-lite-c3.yaml` | Minimal C3 firmware |
+| `firmware/src/` | Standalone S3 Full |
+| `firmware/data/` | Profiles and the built Full interface |
+| `web/` | Preact interface sources |
+| `components/` | ESPHome Modbus and captive portal components |
+| `reference/solarman/` | ha-solarman definitions and reference code |
+| `tools/` | Converters, diagnostics and tests |
 
-- [Прошивка C3 Lite и S3 Full](docs/FLASHING.md).
-- [Интерфейс и автоматизации Full](GATEWAY.md).
-- [Формат JSON-профилей и генерация LV/HV](docs/PROFILE_FORMAT.md).
-- [Справка исходного ESPHome-компонента](docs/ESPHOME_COMPONENT.md).
+- [Flashing C3 Lite and S3 Full](docs/FLASHING.md).
+- [Full interface and automations](GATEWAY.md).
+- [JSON profile format and LV/HV generation](docs/PROFILE_FORMAT.md).
+- [Reference for the original ESPHome component](docs/ESPHOME_COMPONENT.md).
 
-Отдельный пример `deye-bridge-c3-rse.yaml` включает ESPHome API и OTA.
-Он отличается от Lite и требует локального `secrets.yaml` по образцу
-`secrets.example.yaml`. Локальные пароли, окружение, сборки и USB-бэкапы
-в Git не включаются.
+The separate example `deye-bridge-c3-rse.yaml` enables the ESPHome API and OTA.
+It differs from Lite and requires a local `secrets.yaml` based on
+`secrets.example.yaml`. Local passwords, environments, builds and USB backups
+are not committed to Git.
 
-Лицензия — [LICENSE](LICENSE). Исходный ESPHome-компонент:
+License — [LICENSE](LICENSE). Original ESPHome component:
 [rosenrot00/esphome_modbus_bridge](https://github.com/rosenrot00/esphome_modbus_bridge).

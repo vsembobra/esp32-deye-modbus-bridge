@@ -2,6 +2,7 @@
 """Local UI dev harness: static production UI + synthetic read-only Modbus data."""
 import ast
 import json
+import os
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -36,7 +37,10 @@ for it in prof["items"]:
     items.append(o)
 
 STATE = {"ok": True, "uptime_s": 100, "ap_mode": True, "ip": "192.168.4.1",
-         "heap": 170000,
+         "heap": 170000, "time_source": "inverter",
+         "firmware": {"version": "mock-1.0", "built": "Dec  1 2026 12:00:00", "slot": "app0",
+                      "pending_verification": False, "rolled_back": False,
+                      "previous_available": True, "uploading": False},
          "inverters": [{"name": "Inverter", "addr": 1, "profile": PROFILE,
                         "online": True, "items": len(items)}]}
 ITEMS = {"ok": True, "profile": PROFILE, "name": "Inverter",
@@ -64,6 +68,8 @@ def eval_node(node, values):
     if isinstance(node, ast.Constant) and isinstance(node.value, (int, float, str, bool)):
         return node.value
     if isinstance(node, ast.Name):
+        if node.id in ("true", "false"):
+            return node.id == "true"
         if node.id not in values:
             raise ValueError(f"unknown variable: {node.id}")
         return values[node.id]
@@ -93,17 +99,56 @@ def eval_node(node, values):
     raise ValueError("unsupported expression")
 
 
+# Login emulation. Off by default so UI checks need no session; the browser
+# check switches it on with POST /api/__mock_auth {"enforce": true}.
+AUTH = {"enforce": False, "user": "admin", "password": "admin", "must_change": True, "tokens": set()}
+
+
+def reset_auth(enforce):
+    AUTH.update({"enforce": enforce, "user": "admin", "password": "admin",
+                 "must_change": True, "tokens": set()})
+
+
 class H(BaseHTTPRequestHandler):
-    def _json(self, obj, status=200):
+    def _json(self, obj, status=200, cookie=None):
         body = json.dumps(obj).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        if cookie is not None:
+            self.send_header("Set-Cookie", f"dg_session={cookie}; Path=/; HttpOnly; SameSite=Strict"
+                             + ("" if cookie else "; Max-Age=0"))
         self.end_headers()
         self.wfile.write(body)
 
+    def _token(self):
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            name, _, value = part.strip().partition("=")
+            if name == "dg_session": return value
+        return ""
+
+    def _session(self, cookie=None):
+        if not AUTH["enforce"]:
+            return self._json({"ok": True, "logged_in": True, "must_change": False, "user": "admin"})
+        logged = self._token() in AUTH["tokens"] if cookie is None else bool(cookie)
+        return self._json({"ok": True, "logged_in": logged,
+                           "must_change": logged and AUTH["must_change"],
+                           **({"user": AUTH["user"]} if logged else {})}, cookie=cookie)
+
+    def _guard(self, path):
+        """Same rules as the firmware middleware; returns True when answered."""
+        if not AUTH["enforce"] or not path.startswith("/api/"): return False
+        if path in ("/api/session", "/api/login", "/api/__mock_auth"): return False
+        if self._token() not in AUTH["tokens"]:
+            self._json({"ok": False, "error": "login_required"}, 401); return True
+        if AUTH["must_change"] and path not in ("/api/password", "/api/logout"):
+            self._json({"ok": False, "error": "password_change_required"}, 403); return True
+        return False
+
     def do_GET(self):
         path = self.path.split("?")[0]
+        if self._guard(path): return
+        if path == "/api/session": return self._session()
         if path == "/api/state": return self._json(STATE)
         if path == "/api/items": return self._json(ITEMS)
         if path == "/api/profiles": return self._json(["deye_hybrid", "deye_p3"])
@@ -130,11 +175,43 @@ class H(BaseHTTPRequestHandler):
         global DEVICES, INPUTS, RULES, CONFIG
         path = self.path.split("?")[0]
         n = int(self.headers.get("Content-Length", 0))
-        try: body = json.loads(self.rfile.read(n) or b"{}")
+        raw = self.rfile.read(n)
+        try: body = json.loads(raw or b"{}")
         except Exception: body = {}
+        if self._guard(path): return
+        if path == "/api/firmware":
+            # Real firmware streams the file into the inactive slot and reboots.
+            ok = b'name="firmware"' in raw and b"\xe9" in raw
+            return self._json({"ok": ok, "rebooting": ok} if ok else
+                              {"ok": False, "error": "not an ESP32 application image"}, 200 if ok else 400)
+        if path == "/api/firmware-previous":
+            return self._json({"ok": True})
+        if path == "/api/__mock_auth":
+            reset_auth(bool(body.get("enforce")))
+            return self._json({"ok": True})
+        if path == "/api/login":
+            if body.get("user") != AUTH["user"] or body.get("password") != AUTH["password"]:
+                return self._json({"ok": False, "error": "wrong user name or password"}, 401)
+            token = os.urandom(16).hex()
+            AUTH["tokens"].add(token)
+            return self._session(cookie=token)
+        if path == "/api/logout":
+            AUTH["tokens"].discard(self._token())
+            return self._session(cookie="")
+        if path == "/api/password":
+            if body.get("current") != AUTH["password"]:
+                return self._json({"ok": False, "error": "current password is wrong"}, 400)
+            if len(body.get("password") or "") < 8 or body.get("password") == "admin":
+                return self._json({"ok": False, "error": "password must be 8-64 characters"}, 400)
+            AUTH.update({"user": body.get("user") or "admin", "password": body["password"],
+                         "must_change": False, "tokens": set()})
+            token = os.urandom(16).hex()
+            AUTH["tokens"].add(token)
+            return self._session(cookie=token)
         if path == "/api/profile-recommendation":
-            return self._json({"ok": True, "addr": body.get("addr"),
-                               "profile": "deye_p3", "variant": 1, "device_type": 6})
+            # Real firmware answers 202 and finishes the job on its worker task.
+            return self._json({"ok": True, "done": True, "success": True, "data": {
+                "addr": body.get("addr"), "profile": "deye_p3", "variant": 1, "device_type": 6}})
         if path == "/api/config":
             CONFIG = body
             return self._json({"ok": True})
@@ -161,15 +238,50 @@ class H(BaseHTTPRequestHandler):
         if path == "/api/device":
             for device in DEVICES:
                 if device["id"] == body.get("id"): device["on"] = body.get("on", False)
-            return self._json({"ok": True})
+            return self._json({"ok": True, "done": True, "success": True})
+        if path == "/api/automation/validate":
+            rule = body.get("rule") or {}
+            if not rule.get("expression"):
+                return self._json({"ok": False, "error": "expression is empty"}, 400)
+            by_key = {it["key"]: it for it in ITEMS["items"]}
+            actions = []
+            for branch, key in (("true", "on_true"), ("false", "on_false")):
+                for a in rule.get(key) or []:
+                    if a.get("type") == "write":
+                        item = by_key.get(a.get("key"), {})
+                        actions.append({"branch": branch, "type": "write", "key": a.get("key"),
+                                        "name": item.get("name"), "uom": item.get("uom"),
+                                        "value": a.get("value"),
+                                        "current": item.get("value", item.get("text"))})
+                    else:
+                        actions.append({"branch": branch, "type": "device", "id": a.get("id"),
+                                        "on": a.get("on", False)})
+            return self._json({"ok": True, "mode": rule.get("mode", "event"), "actions": actions})
+        if path == "/api/automation/check-profile":
+            report = [{"name": r.get("name"), "ok": i != 0,
+                       **({} if i else {"error": "grid_max_export_power_number: unknown or read-only write target"})}
+                      for i, r in enumerate(RULES)]
+            return self._json({"ok": True, "done": True, "success": True, "data": {
+                "profile": body.get("profile"), "variant": body.get("variant"), "rules": report}})
         if path == "/api/automation":
-            RULES = [{**r, "state": r.get("state", "UNKNOWN"),
-                      "gpio_level": r.get("gpio_level", False),
-                      "restore_pending": r.get("restore_pending", False),
+            RULES = [{**r, "mode": r.get("mode", "event"),
+                      "state": r.get("state", "UNKNOWN"),
                       "phase": r.get("phase", "BASELINE"),
                       "confirmed_state": r.get("confirmed_state", "UNKNOWN"),
                       "remaining_s": r.get("remaining_s", 0)} for r in body.get("rules", [])]
-            return self._json({"ok": True})
+            # Same non-fatal check as the firmware: one target, several rules.
+            owners = {}
+            for r in RULES:
+                if r.get("enabled", True) is False: continue
+                seen = set()
+                for a in (r.get("on_true") or []) + (r.get("on_false") or []):
+                    target = (f"parameter {a.get('key')}" if a.get("type") == "write"
+                              else f"relay {a.get('id')}")
+                    if target not in seen:
+                        seen.add(target); owners.setdefault(target, []).append(r.get("name"))
+            warnings = [f"{t} is controlled by several rules: {', '.join(n)}"
+                        for t, n in owners.items() if len(n) > 1]
+            return self._json({"ok": True, "warnings": warnings})
         if path == "/api/write":
             key, value = body.get("key"), body.get("value")
             for it in ITEMS["items"]:
@@ -179,7 +291,7 @@ class H(BaseHTTPRequestHandler):
                         it.pop("value", None)
                     else: it["value"] = value
             print(f"mock write: {key} = {value!r}")
-            return self._json({"ok": True})
+            return self._json({"ok": True, "done": True, "success": True})
         if path == "/api/log":
             print("UI:", body.get("msg"))
             return self._json({"ok": True})

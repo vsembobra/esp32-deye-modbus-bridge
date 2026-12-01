@@ -13,6 +13,7 @@ constexpr uint8_t MAX_DEPTH = 32;
 enum class TokenType : uint8_t {
   End, Name, Number, String, True, False,
   LParen, RParen, Not, And, Or, Eq, Ne, Lt, Le, Gt, Ge,
+  Plus, Minus, Star, Slash, Comma,
 };
 
 struct Token {
@@ -104,10 +105,9 @@ private:
       return;
     }
 
-    if (isdigit((unsigned char)c) || c == '.' ||
-        ((c == '-' || c == '+') && _pos < _source.length() &&
-         (isdigit((unsigned char)_source[_pos]) || _source[_pos] == '.'))) {
-      _pos = start;  // strtod must include the first digit (or sign/decimal point)
+    // Signs are operators (unary minus is parsed), so "a-5" is a subtraction.
+    if (isdigit((unsigned char)c) || c == '.') {
+      _pos = start;  // strtod must include the first digit (or decimal point)
       char* end = nullptr;
       _token.number = strtod(_source.c_str() + _pos, &end);
       if (end == _source.c_str() + _pos) {
@@ -152,6 +152,11 @@ private:
     switch (c) {
       case '(': _token.type = TokenType::LParen; return;
       case ')': _token.type = TokenType::RParen; return;
+      case '+': _token.type = TokenType::Plus; return;
+      case '-': _token.type = TokenType::Minus; return;
+      case '*': _token.type = TokenType::Star; return;
+      case '/': _token.type = TokenType::Slash; return;
+      case ',': _token.type = TokenType::Comma; return;
       case '&':
         if (_source[_pos] == '&') { _pos++; _token.type = TokenType::And; _token.text = "&&"; }
         else fail("expected &&");
@@ -200,9 +205,11 @@ private:
       return addNode(std::move(node));
     }
     if (_token.type == TokenType::Name) {
-      node.op = Expression::Op::Name;
-      node.name = _token.text;
+      String name = _token.text;
       next();
+      if (_token.type == TokenType::LParen) return parseCall(name, depth);
+      node.op = Expression::Op::Name;
+      node.name = name;
       return addNode(std::move(node));
     }
     if (_token.type == TokenType::LParen) {
@@ -217,16 +224,74 @@ private:
     return -1;
   }
 
+  // abs(x), min(a, b), max(a, b). Unknown functions are compile errors.
+  int parseCall(const String& name, uint8_t depth) {
+    Expression::Op op;
+    size_t arity;
+    if (name == "abs") { op = Expression::Op::Abs; arity = 1; }
+    else if (name == "min") { op = Expression::Op::Min; arity = 2; }
+    else if (name == "max") { op = Expression::Op::Max; arity = 2; }
+    else { fail("unknown function: " + name); return -1; }
+    next();  // (
+    int args[2] = {-1, -1};
+    for (size_t i = 0; i < arity; i++) {
+      if (i) {
+        if (_token.type != TokenType::Comma) { fail(name + "() needs " + String((int)arity) + " arguments"); return -1; }
+        next();
+      }
+      args[i] = parseOr(depth + 1);
+      if (args[i] < 0) return -1;
+    }
+    if (_token.type != TokenType::RParen) { fail(name + "() needs " + String((int)arity) + " arguments"); return -1; }
+    next();
+    return arity == 1 ? unary(op, args[0]) : binary(op, args[0], args[1]);
+  }
+
   int parseUnary(uint8_t depth) {
+    if (depth > MAX_DEPTH) { fail("expression is nested too deeply"); return -1; }
     if (_token.type == TokenType::Not) {
       next();
       return unary(Expression::Op::Not, parseUnary(depth + 1));
     }
+    if (_token.type == TokenType::Minus) {
+      next();
+      return unary(Expression::Op::Neg, parseUnary(depth + 1));
+    }
+    if (_token.type == TokenType::Plus) {
+      next();
+      return parseUnary(depth + 1);
+    }
     return parsePrimary(depth);
   }
 
-  int parseRelational(uint8_t depth) {
+  int parseMultiplicative(uint8_t depth) {
     int left = parseUnary(depth);
+    while (left >= 0) {
+      Expression::Op op;
+      if (_token.type == TokenType::Star) op = Expression::Op::Mul;
+      else if (_token.type == TokenType::Slash) op = Expression::Op::Div;
+      else return left;
+      next();
+      left = binary(op, left, parseUnary(depth));
+    }
+    return -1;
+  }
+
+  int parseAdditive(uint8_t depth) {
+    int left = parseMultiplicative(depth);
+    while (left >= 0) {
+      Expression::Op op;
+      if (_token.type == TokenType::Plus) op = Expression::Op::Add;
+      else if (_token.type == TokenType::Minus) op = Expression::Op::Sub;
+      else return left;
+      next();
+      left = binary(op, left, parseMultiplicative(depth));
+    }
+    return -1;
+  }
+
+  int parseRelational(uint8_t depth) {
+    int left = parseAdditive(depth);
     while (left >= 0) {
       Expression::Op op;
       if (_token.type == TokenType::Lt) op = Expression::Op::Lt;
@@ -235,7 +300,7 @@ private:
       else if (_token.type == TokenType::Ge) op = Expression::Op::Ge;
       else return left;
       next();
-      left = binary(op, left, parseUnary(depth));
+      left = binary(op, left, parseAdditive(depth));
     }
     return -1;
   }
@@ -301,6 +366,35 @@ Value compare(Expression::Op op, const Value& a, const Value& b) {
   }
 }
 
+// Numbers and booleans take part in arithmetic; strings and UNKNOWN do not.
+bool numeric(const Value& value, double& out) {
+  if (value.type != ValueType::Number && value.type != ValueType::Bool) return false;
+  out = value.number;
+  return true;
+}
+
+Value arithmetic(Expression::Op op, const Value& a, const Value& b) {
+  double x, y;
+  if (!numeric(a, x)) return Value::unknown();
+  if (op == Expression::Op::Neg) return Value::num(-x);
+  if (op == Expression::Op::Abs) return Value::num(std::fabs(x));
+  if (!numeric(b, y)) return Value::unknown();
+  double result;
+  switch (op) {
+    case Expression::Op::Add: result = x + y; break;
+    case Expression::Op::Sub: result = x - y; break;
+    case Expression::Op::Mul: result = x * y; break;
+    case Expression::Op::Div:
+      if (y == 0) return Value::unknown();
+      result = x / y;
+      break;
+    case Expression::Op::Min: result = x < y ? x : y; break;
+    case Expression::Op::Max: result = x > y ? x : y; break;
+    default: return Value::unknown();
+  }
+  return std::isfinite(result) ? Value::num(result) : Value::unknown();
+}
+
 bool Expression::compile(const String& source, String& error) {
   _source = source;
   _nodes.clear();
@@ -352,6 +446,16 @@ Value Expression::evalNode(int index, const ValueResolver& resolver) const {
     case Op::Gt:
     case Op::Ge:
       return compare(node.op, evalNode(node.left, resolver), evalNode(node.right, resolver));
+    case Op::Neg:
+    case Op::Abs:
+      return arithmetic(node.op, evalNode(node.left, resolver), Value::unknown());
+    case Op::Add:
+    case Op::Sub:
+    case Op::Mul:
+    case Op::Div:
+    case Op::Min:
+    case Op::Max:
+      return arithmetic(node.op, evalNode(node.left, resolver), evalNode(node.right, resolver));
   }
   return Value::unknown();
 }

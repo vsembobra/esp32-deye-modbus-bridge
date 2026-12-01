@@ -18,7 +18,6 @@ std::string stored() {
 int main() {
   JsonDocument input;
   CHECK(!deserializeJson(input, R"JSON({"inverters":[
-    {"name":"LV","addr":1,"profile":"deye_p3","variant":0},
     {"name":"HV","addr":2,"profile":"deye_p3","variant":1}]})JSON"));
   Settings selected;
   String error;
@@ -27,20 +26,37 @@ int main() {
   CHECK(reloaded.load());
   JsonDocument output;
   reloaded.toJson(output.to<JsonObject>());
-  CHECK(output["inverters"][1]["variant"].is<int>());
-  CHECK(output["inverters"][1]["variant"].as<int>() == 1);
-  CHECK(output["inverters"][0]["variant"].as<int>() == 0);
+  CHECK(output["inverters"].size() == 1);
+  CHECK(output["inverters"][0]["variant"].is<int>());
+  CHECK(output["inverters"][0]["variant"].as<int>() == 1);
+  CHECK(output["inverters"][0]["addr"].as<int>() == 2);
 
-  fixture(R"JSON({"inverters":[{"addr":1,"profile":"auto"},
-    {"addr":2,"profile":"deye_p3"},{"addr":3,"profile":"deye_hybrid"}]})JSON");
-  const auto oldFile = stored();
+  // One gateway serves one inverter: a second one is rejected.
+  CHECK(!deserializeJson(input, R"JSON({"inverters":[
+    {"name":"LV","addr":1,"profile":"deye_p3","variant":0},
+    {"name":"HV","addr":2,"profile":"deye_p3","variant":1}]})JSON"));
+  error = "";
+  CHECK(!selected.applyJson(input.as<JsonObject>(), error) && error.length());
+
+  // Legacy multi-inverter configs keep only the first entry, without saving.
+  fixture(R"JSON({"inverters":[{"addr":3,"profile":"deye_hybrid"},
+    {"addr":2,"profile":"deye_p3"}]})JSON");
   CHECK(reloaded.load());
   reloaded.toJson(output.to<JsonObject>());
-  CHECK(output["inverters"][0]["profile"].as<String>().isEmpty());
-  CHECK(output["inverters"][1]["profile"].as<String>().isEmpty());
-  CHECK(output["inverters"][2]["profile"].as<String>() == "deye_hybrid");
-  CHECK(output["inverters"][2]["variant"].as<int>() == 0);
-  CHECK(stored() == oldFile);  // migrating in memory never silently saves a choice
+  CHECK(output["inverters"].size() == 1);
+  CHECK(output["inverters"][0]["profile"].as<String>() == "deye_hybrid");
+  CHECK(output["inverters"][0]["variant"].as<int>() == 0);
+
+  for (const char* legacy : {R"JSON({"inverters":[{"addr":1,"profile":"auto"}]})JSON",
+                             R"JSON({"inverters":[{"addr":2,"profile":"deye_p3"}]})JSON"}) {
+    fixture(legacy);
+    const auto before = stored();
+    CHECK(reloaded.load());
+    reloaded.toJson(output.to<JsonObject>());
+    CHECK(output["inverters"][0]["profile"].as<String>().isEmpty());
+    CHECK(stored() == before);  // migrating in memory never silently saves a choice
+  }
+  const auto oldFile = stored();
 
   for (const char* bad : {
       R"({"inverters":[{"addr":1,"profile":"auto","variant":0}]})",
@@ -52,7 +68,7 @@ int main() {
       R"({"inverters":[{"addr":1,"profile":"deye_hybrid","variant":true}]})",
       R"({"inverters":[{"addr":257,"profile":"deye_p3","variant":0}]})",
       R"({"inverters":[{"addr":1,"profile":"deye_p3","variant":0},
-                           {"addr":1,"profile":"deye_p3","variant":1}]})"}) {
+                           {"addr":2,"profile":"deye_p3","variant":1}]})"}) {
     CHECK(!deserializeJson(input, bad));
     error = "";
     CHECK(!reloaded.applyJson(input.as<JsonObject>(), error));

@@ -434,3 +434,43 @@ button.save { background: var(--green); border-color: var(--green); color: #0612
 }
 .toast.err { border-color: var(--red); color: var(--red); }
 .profile-probe-actions { display: flex; gap: 8px; flex-wrap: wrap; margin: 8px 0; }
+
+/* rule modes and phases */
+.mode-badge {
+  font-size: 10px; padding: 1px 6px; border-radius: 8px;
+  border: 1px solid var(--dim); color: var(--dim);
+}
+.mode-select { display: grid; gap: 6px; margin: 8px 0; }
+.mode-select .chk { align-items: flex-start; gap: 8px; font-size: 13px; line-height: 1.35; }
+.mode-select input { margin-top: 3px; flex: none; }
+.rule-phase.phase-retry { color: var(--red); }
+.rule-phase.phase-waiting_for_inverter, .rule-phase.phase-cooldown { color: var(--amber); }
+.rule-phase.phase-waiting_for_data, .rule-phase.phase-baseline,
+.rule-phase.phase-disabled { color: var(--dim); }
+
+/* rule editor */
+.rule-row.editing { outline: 1px solid var(--accent); border-radius: 8px; }
+.rule-head .rule-edit, .rule-head .rule-copy { padding: 2px 8px; font-size: 12px; }
+.templates { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 6px 0 10px; }
+.templates .template { font-size: 12px; padding: 4px 8px; }
+.suggestion-group { display: block; font-style: normal; font-size: 10px; color: var(--dim); }
+.action-row .action-limits { grid-column: 1 / -1; margin: 0; }
+.rule-buttons { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; margin-top: 8px; }
+.dry-run { margin-top: 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px;
+  font-size: 13px; display: grid; gap: 4px; }
+.dry-run-row { overflow-wrap: anywhere; }
+.rule-compat { margin-top: 6px; }
+.rule-compat.ok { color: var(--green); }
+.rule-compat-row { font-size: 12px; margin-top: 4px; overflow-wrap: anywhere; }
+
+/* login */
+.login-form, .password-form { display: grid; gap: 8px; }
+.login-form, .password-form.card { max-width: 420px; margin: 24px auto; }
+.account .password-form { margin: 10px 0; }
+.account .logout { margin-top: 4px; }
+
+/* firmware update */
+.firmware-upload { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0; }
+.firmware-upload input[type=file] { flex: 1 1 200px; min-width: 0; }
+.firmware-progress { width: 100%; height: 10px; }
+.firmware-previous { margin-top: 6px; }

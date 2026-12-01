@@ -2,6 +2,7 @@
 
 #include <LittleFS.h>
 #include "Devices.h"
+#include "FsUtil.h"
 #include "GpioPins.h"
 #include "Settings.h"
 
@@ -71,11 +72,7 @@ bool GpioInputs::save() const {
     o["activeLow"] = input.activeLow;
     o["pull"] = input.pull;
   }
-  File file = LittleFS.open(INPUTS_PATH, "w");
-  if (!file) return false;
-  serializeJson(doc, file);
-  file.close();
-  return true;
+  return saveJsonAtomic(INPUTS_PATH, doc);
 }
 
 bool GpioInputs::applyJson(JsonArray in, String& err) {

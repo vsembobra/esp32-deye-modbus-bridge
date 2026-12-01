@@ -1,12 +1,122 @@
-// System tab: Wi-Fi, RS485, timezone and the inverter list.
+// System tab: Wi-Fi, RS485, timezone and the inverter (one per gateway).
 // Saving reboots the gateway because bus and network settings apply at boot.
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { config, profiles, status, saveConfig, scanWifi, recommendProfile, toast } from '../store.js';
+import {
+  config, profiles, status, rules, session, saveConfig, scanWifi, recommendProfile, checkProfileRules,
+  logout, toast, uploadFirmware, waitForGateway, selectPreviousFirmware,
+} from '../store.js';
+import { PasswordForm } from '../Login.jsx';
+
+// Before switching the inverter type, show which automation rules would stop
+// running with the new profile (missing parameter, value out of range...).
+function RuleCompatibility({ saved, draft }) {
+  const [result, setResult] = useState(null);
+  const changed = draft?.profile && draft.variant >= 0 &&
+    (draft.profile !== saved?.profile || draft.variant !== saved?.variant);
+  const count = rules.value.length;
+  useEffect(() => {
+    if (!changed || !count) { setResult(null); return undefined; }
+    let active = true;
+    setResult({ loading: true });
+    checkProfileRules(draft.profile, draft.variant)
+      .then((data) => { if (active) setResult(data); })
+      .catch((e) => { if (active) setResult({ error: e.message }); });
+    return () => { active = false; };
+  }, [changed, draft?.profile, draft?.variant, count]);
+  if (!changed || !count || !result) return null;
+  if (result.loading) return <div class="hint rule-compat">Checking automation rules for the new type…</div>;
+  if (result.error) return <div class="rule-error rule-compat">Rule check failed: {result.error}</div>;
+  const failing = (result.rules || []).filter((rule) => !rule.ok);
+  if (!failing.length) {
+    return <div class="hint rule-compat ok">All {result.rules.length} automation rules work with this type.</div>;
+  }
+  return (
+    <div class="banner rule-compat">
+      <strong>{failing.length} of {result.rules.length} automation rules will stop running with
+        this type.</strong> They are kept and shown as invalid; edit them after the change.
+      {failing.map((rule) => <div class="rule-compat-row">{rule.name}: {rule.error}</div>)}
+    </div>
+  );
+}
 
 function profileLabel(profile, variant) {
   if (profile === 'deye_p3') return variant === 1 ? 'Deye — 3-phase HV' : 'Deye — 3-phase LV';
   if (profile === 'deye_hybrid') return 'Deye — single-phase';
   return profile;
+}
+
+// Firmware update over the network: the image goes to the inactive slot and
+// is checked before the gateway reboots into it; a failing image rolls back.
+function FirmwareCard() {
+  const fw = status.value?.firmware;
+  const [file, setFile] = useState(null);
+  const [progress, setProgress] = useState(null);
+  const [phase, setPhase] = useState('');
+
+  async function finish(message) {
+    setPhase('Rebooting… the page reloads when the gateway is back.');
+    const back = await waitForGateway();
+    if (back) location.reload();
+    else setPhase('The gateway did not come back within 2 minutes. Check it locally.');
+    if (back) toast(message);
+  }
+
+  async function upload() {
+    if (!file) return;
+    if (!/\.bin$/i.test(file.name)) return toast('Choose the firmware .bin file', false);
+    setProgress(0);
+    setPhase('Uploading… keep this page open and the gateway powered.');
+    try {
+      await uploadFirmware(file, setProgress);
+      setProgress(1);
+      await finish('Firmware updated');
+    } catch (e) {
+      setProgress(null);
+      setPhase('');
+      toast(e.message, false);
+    }
+  }
+
+  async function previous() {
+    if (!confirm('Reboot into the previous firmware?')) return;
+    try {
+      await selectPreviousFirmware();
+      await finish('Previous firmware started');
+    } catch (e) { toast(e.message, false); }
+  }
+
+  if (!fw) return null;
+  const busy = progress !== null;
+  return (
+    <div class="card firmware">
+      <h3>Firmware</h3>
+      <div class="hint">
+        Version <strong>{fw.version}</strong> · built {fw.built} · slot {fw.slot}
+        {fw.pending_verification ? ' · new, confirmed after 60 s of normal work' : ''}
+      </div>
+      {fw.rolled_back && (
+        <div class="banner">The last installed firmware failed to start and the gateway
+          returned to this version automatically.</div>
+      )}
+      <div class="firmware-upload">
+        <input type="file" accept=".bin,application/octet-stream" disabled={busy}
+          onChange={(e) => setFile(e.target.files?.[0] || null)} />
+        <button class="primary" disabled={!file || busy} onClick={upload}>Update firmware</button>
+      </div>
+      {busy && <progress class="firmware-progress" max="1" value={progress} />}
+      {phase && <div class="hint">{phase}</div>}
+      <div class="hint">
+        Use <code>firmware.bin</code> of the ESP32-S3 Full build (<code>python flash.py --chip esp32s3
+        --firmware full --build-only</code>) or update from a computer with
+        <code>python flash.py --firmware full --ota {status.value?.ip || 'IP'}</code>.
+        Settings and rules are kept. If the new firmware crashes during its first minute,
+        the gateway goes back to the current version by itself.
+      </div>
+      {fw.previous_available && !busy && (
+        <button class="firmware-previous" onClick={previous}>Start the previous firmware</button>
+      )}
+    </div>
+  );
 }
 
 export function System() {
@@ -93,7 +203,7 @@ export function System() {
 
   async function save() {
     try {
-      await saveConfig(cfg);
+      await saveConfig({ ...cfg, inverters: cfg.inverters.slice(0, 1) });
       toast('Saved. The gateway is rebooting…');
     } catch (e) {
       toast(e.message, false);
@@ -159,10 +269,11 @@ export function System() {
       </div>
 
       <div class="card">
-        <h3>Inverters</h3>
-        <div class="hint">Choose a profile once and save it. Recommendations never change your selection.
-          Type checks use the currently saved RS485 settings.</div>
-        {cfg.inverters.map((inv, i) => {
+        <h3>Inverter</h3>
+        <div class="hint">One gateway serves one inverter. Choose its profile once and save it.
+          Recommendations never change your selection. Type checks use the currently saved
+          RS485 settings.</div>
+        {cfg.inverters.slice(0, 1).map((inv, i) => {
           const recommendation = recommendations[inv.addr];
           const available = recommendation?.profile && choices.some((choice) =>
             choice.profile === recommendation.profile && choice.variant === recommendation.variant);
@@ -185,11 +296,8 @@ export function System() {
                   <option key={choice.key} value={choice.key}>{choice.label}</option>
                 ))}
               </select>
-              <button class="danger" disabled={cfg.inverters.length <= 1}
-                onClick={() => set({ inverters: cfg.inverters.filter((_, j) => j !== i) })}>
-                ✕
-              </button>
             </div>
+            <RuleCompatibility saved={config.value?.inverters?.[0]} draft={inv} />
             <div class="hint profile-recommendation">
               {recommendation?.loading ? 'Checking inverter type…' : recommendation?.error
                 ? `${recommendation.error}. You can select a profile manually.`
@@ -209,26 +317,23 @@ export function System() {
           </div>
           );
         })}
-        <button
-          onClick={() =>
-            set({
-              inverters: [
-                ...cfg.inverters,
-                { name: `Inverter ${cfg.inverters.length + 1}`, addr: cfg.inverters.length + 1,
-                  profile: '', variant: -1 },
-              ],
-            })
-          }
-        >
-          + Inverter
-        </button>
       </div>
 
       <div class="banner">
-        Saving reboots the gateway (Wi-Fi, bus and the inverter list
+        Saving reboots the gateway (Wi-Fi, bus and the inverter profile
         are applied at boot).
       </div>
       <button class="primary" onClick={save}>Save and reboot</button>
+
+      <FirmwareCard />
+
+      <div class="card account">
+        <h3>Account</h3>
+        <div class="hint">Logged in as <strong>{session.value?.user}</strong>. Changing the
+          password logs out every other browser. Hold BOOT for 10 s to restore admin/admin.</div>
+        <PasswordForm />
+        <button class="logout" onClick={logout}>Log out</button>
+      </div>
 
       {status.value && (
         <div class="hint" style={{ marginTop: 12 }}>

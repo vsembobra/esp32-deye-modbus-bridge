@@ -1,34 +1,34 @@
-# Выбор и запись прошивки
+# Choosing and flashing the firmware
 
-Запуск из корня проекта:
+Run from the project root:
 
 ```bash
 python3 flash.py
 ```
 
-Скрипт предлагает выбрать контроллер и прошивку, ножки RS485 для Lite,
-скорость шины, режим установки и USB-порт. После сборки он определяет
-реальный чип, показывает адреса записи и запрашивает подтверждение.
+The script asks you to choose the controller and firmware, the RS485 pins for Lite,
+the bus baud rate, the install mode and the USB port. After the build it detects
+the actual chip, shows the write addresses and asks for confirmation.
 
-| Контроллер | Прошивка | Возможности |
+| Controller | Firmware | Features |
 |---|---|---|
-| ESP32-C3, 4 МБ flash | Lite | Modbus TCP :502 и captive portal для Wi-Fi |
-| ESP32-S3, от 8 МБ flash и 8 МБ octal PSRAM | Full | Текущий веб-интерфейс, автоматизации и Modbus TCP |
+| ESP32-C3, 4 MB flash | Lite | Modbus TCP :502 and a captive portal for Wi-Fi |
+| ESP32-S3, 8 MB flash or more and 8 MB octal PSRAM | Full | The current web interface, automations and Modbus TCP |
 
-В Full тип и LV/HV выбираются вручную в разделе «Система» и сохраняются.
-При открытии меню появляется рекомендация; сама она выбор не меняет.
-После обновления старые `Auto` и `deye_p3` без явного LV/HV потребуют одного
-ручного выбора. Новый UI и коэффициенты встроены в приложение: достаточно
-режима **update**, файловая система с настройками не перезаписывается.
+In Full, the type and LV/HV are chosen manually in the "System" tab and saved.
+When the menu is opened, a recommendation appears; it does not change the selection by itself.
+After an update, old `Auto` and `deye_p3` without an explicit LV/HV will require one
+manual selection. The new UI and scale factors are built into the application: the
+**update** mode is enough, and the file system with the settings is not overwritten.
 
-Несовместимую пару, например C3 + Full, скрипт отклоняет до записи.
-Поддерживаются macOS, Linux и Windows с Python 3.11.
-У S3 проверяется информация о встроенной PSRAM. Если модуль использует внешнюю
-PSRAM, подтвердите наличие именно 8 МБ octal PSRAM по модели N8R8/N16R8.
-В пакетном запуске для этого есть `--external-psram-8mb`. ROM не позволяет
-проверить наличие внешней памяти; подтверждение относится к модели платы.
+The script rejects an incompatible pair, such as C3 + Full, before writing.
+macOS, Linux and Windows with Python 3.11 are supported.
+For the S3, the embedded PSRAM information is checked. If the module uses external
+PSRAM, confirm that it really has 8 MB of octal PSRAM based on the N8R8/N16R8 model.
+In a non-interactive run, use `--external-psram-8mb` for this. The ROM cannot
+verify the presence of external memory; the confirmation is based on the board model.
 
-## Зависимости — один раз
+## Dependencies — once
 
 ```bash
 python3 -m venv .venv-flasher
@@ -37,99 +37,132 @@ python -m pip install -r requirements-flasher.txt
 python flash.py
 ```
 
-На Windows вместо `source` используйте `.venv-flasher\Scripts\activate`.
-Для сборки нужен интернет для загрузки инструментов и библиотек; уже
-загруженные инструменты и исходники библиотек используются из кэша.
-ESPHome закреплён на 2024.12.4: с ним совместим локальный исправленный
-captive portal. Скрипт не изменяет `secrets.yaml` и исходную C3-конфигурацию.
+On Windows, use `.venv-flasher\Scripts\activate` instead of `source`.
+The build needs internet access to download tools and libraries; tools
+and library sources that were already downloaded are used from the cache.
+ESPHome is pinned to 2024.12.4: the local patched captive portal is compatible
+with it. The script does not modify `secrets.yaml` or the original C3 configuration.
 
-## Lite на ESP32-C3
+## Lite on ESP32-C3
 
-В Lite нет панели управления инвертором, локальных правил, JSON-профилей
-или ESPHome Native API. Запросы отправляет `ha-solarman` через обычный
-Modbus TCP; C3 преобразует их в Modbus RTU и возвращает ответ инвертора.
-Портал Lite содержит только форму Wi-Fi; загрузка прошивки через портал
-отключена. Обновление выполняется этим скриптом по USB.
+Lite has no inverter control panel, local rules, JSON profiles
+or ESPHome Native API. Requests are sent by `ha-solarman` over plain
+Modbus TCP; the C3 converts them to Modbus RTU and returns the inverter's response.
+The Lite portal contains only the Wi-Fi form; firmware upload through the portal
+is disabled. Updates are done with this script over USB.
 
-Параметры по умолчанию:
+Default parameters:
 
-| Назначение | GPIO |
+| Purpose | GPIO |
 |---|---|
-| TX → DI преобразователя | 6 |
-| RX ← RO преобразователя | 7 |
-| DE и /RE, общий RSE | 5 |
+| TX → converter DI | 6 |
+| RX ← converter RO | 7 |
+| DE and /RE, shared RSE | 5 |
 
-Ножки можно выбрать в меню или аргументами. Для общего DE+/RE на вопрос
-о /RE оставьте `same`. Для отдельных ножек задайте другой GPIO для /RE.
-Если преобразователь автоматически переключает направление, укажите
-`none` для DE и оставьте `same` для /RE; направление GPIO тогда не используется.
+Pins can be chosen in the menu or with arguments. For a shared DE+/RE, leave `same`
+when asked about /RE. For separate pins, set a different GPIO for /RE.
+If the converter switches direction automatically, specify
+`none` for DE and leave `same` for /RE; no direction GPIO is used then.
 
-Скрипт запрещает конфликты TX/RX/направления, GPIO11–17 памяти и GPIO18/19
-USB. Для загрузочных GPIO2/8/9 показывает напоминание о подтяжках; сверяйте
-выбранные GPIO с маркировкой своей платы. К инвертору C3 подключается через
-преобразователь RS485 с подходящими для ESP уровнями UART, не напрямую A/B.
+The script forbids TX/RX/direction conflicts, the flash memory GPIO11–17 and the USB GPIO18/19.
+For the strapping GPIO2/8/9 it shows a reminder about pull-ups/pull-downs; check
+the selected GPIOs against your board's markings. The C3 connects to the inverter through
+an RS485 converter with UART levels suitable for the ESP, not directly to A/B.
 
-Пример с готовыми параметрами:
+Example with preset parameters:
 
 ```bash
 python flash.py --chip esp32c3 --firmware lite --tx 6 --rx 7 --de 5 --mode install
 ```
 
-После записи:
+After flashing:
 
-1. Подключитесь к Wi-Fi **Modbus-Bridge-C3-Setup**, пароль **12741274**.
-2. Откройте появившуюся страницу или `http://192.168.4.1/`.
-3. Выберите роутер и введите пароль. Плата сохранит сеть и подключится к ней.
-4. В `ha-solarman` укажите IP платы, порт **502**, транспорт **Modbus TCP**,
-   профиль инвертора и его **Slave ID** (обычно 1).
+1. Connect to the Wi-Fi network **Modbus-Bridge-C3-Setup**, password **12741274**.
+2. Open the page that appears, or `http://192.168.4.1/`.
+3. Choose your router and enter its password. The board saves the network and connects to it.
+4. In `ha-solarman`, set the board's IP, port **502**, transport **Modbus TCP**,
+   the inverter profile and its **Slave ID** (usually 1).
 
-При недоступной сети портал появится снова после ожидания fallback Wi-Fi.
-Пароль роутера вводится на устройстве и не попадает в сборочную YAML.
-Сгенерированный конфиг и образы хранятся в отдельной папке каждого запуска
-`artifacts/flasher/lite-…/`. Параллельный запуск с другими GPIO не заменяет
-уже собранную прошивку. Путь печатается после сборки.
+If the network is unavailable, the portal appears again after the fallback Wi-Fi timeout.
+The router password is entered on the device and does not end up in the build YAML.
+The generated config and images are stored in a separate folder for each run,
+`artifacts/flasher/lite-…/`. A parallel run with different GPIOs does not replace
+firmware that has already been built. The path is printed after the build.
 
-## Установка и обновление
+## Installation and update
 
-**Первичная установка (`--mode install`)** записывает загрузчик, таблицу
-разделов и приложение. Для Full также записывается LittleFS с веб-интерфейсом
-и профилями. Этот режим заменяет прежнюю структуру/настройки устройства;
-используйте его для новой платы или перехода с другой прошивки.
+**Initial installation (`--mode install`)** writes the bootloader, the partition
+table and the application. For Full, LittleFS with the web interface
+and profiles is written as well. This mode replaces the device's previous layout/settings;
+use it for a new board or when switching from another firmware.
 
-**Обновление (`--mode update`)** требует совпадения существующей разметки.
-Full обновляет только приложение. Lite сначала записывает и проверяет
-приложение, затем отдельной операцией переключает загрузочную OTA-метку,
-сохраняя Wi-Fi, NVS и остальные разделы. Контрольные суммы
-защищённых разделов сравниваются до и после записи, до перезапуска платы.
-При несовпадении разметки скрипт предложит использовать первичную установку.
+**Update (`--mode update`)** requires the existing partition layout to match.
+Full writes the application to the `app0` slot and resets the OTA marker so that
+exactly that slot boots (even if the gateway was previously updated over the network into `app1`).
+Lite first writes and verifies
+the application, then switches the boot OTA marker in a separate operation,
+keeping Wi-Fi, NVS and the other partitions. The checksums of
+protected partitions are compared before and after writing, before the board restarts.
+If the layout does not match, the script suggests using the initial installation.
 
-Скрипт не выполняет полное стирание flash. После успешной проверки записи
-плата перезапускается. При ошибке записи остаётся в загрузчике для повторной
-попытки; при отмене до записи запускается прежнее приложение.
+The script does not perform a full flash erase. After the write is successfully verified,
+the board restarts. On a write error it stays in the bootloader so you can retry;
+if cancelled before writing, the previous application starts.
 
-## Сборка и проверка без платы
+### Migrating Full to the OTA layout
+
+The old Full layout had a single application slot. The new one: two 2.5 MB slots
+(`app0`/`app1`), an OTA marker and a 2.9 MB LittleFS; NVS (login, relay states)
+stays in its old location. If `--mode update` sees the old layout, the script
+performs the migration itself: it reads only the settings files from the old LittleFS
+(`config.json`, `automation.json`, `devices.json`, `inputs.json`) — that is
+tens of kilobytes, not the whole partition — saves a copy of them to
+`artifacts/flasher/<build>/settings-backup/`, builds a new LittleFS
+with the profiles and these files, and writes the partition table, the application,
+the OTA marker and the file system. The bootloader and NVS are not written; their
+checksums are verified. The copy contains the Wi-Fi password; keep it to yourself.
+
+### Network update (OTA)
+
+After the migration, Full firmware can be updated without USB:
+
+- in the web interface: **System → Firmware**, the `firmware.bin` file of an
+  ESP32-S3 Full build (`python flash.py --chip esp32s3 --firmware full --build-only`);
+- from a computer: `python flash.py --firmware full --ota 192.168.5.133`
+  (builds the firmware, asks for the web interface password — or takes it from
+  the `DG_PASSWORD` variable — uploads it and waits for the reboot).
+
+The new image is written to the inactive slot; the running firmware is not touched until
+the image is fully verified. Only an ESP32-S3 image with this project's marker is accepted.
+After the reboot, the new firmware stays "on probation" for 60 seconds: if it
+crashes or hangs (watchdog), the bootloader restores the previous version on its own.
+The previous firmware remains in the second slot, and the **Start the previous
+firmware** button starts it again. Settings and rules are kept during the update.
+Lite is not updated over the network.
+
+## Build and check without a board
 
 ```bash
-# Показать конфигурацию; не собирать и не обращаться к USB
+# Show the configuration; do not build and do not access USB
 python flash.py --chip esp32c3 --firmware lite --tx 6 --rx 7 --de 5 --dry-run
 
-# Собрать Lite; без записи
+# Build Lite; no writing
 python flash.py --chip esp32c3 --firmware lite --build-only
 
-# Собрать Full вместе с образом LittleFS; без записи
+# Build Full together with the LittleFS image; no writing
 python flash.py --chip esp32s3 --firmware full --build-only
 
-# Проверить скрипт
+# Test the script
 python -m unittest discover -s tools/tests -v
 ```
 
-Для полностью заданного запуска без вопросов укажите параметры, `--port`
-и `--yes`. Например:
+For a fully specified run without questions, pass the parameters, `--port`
+and `--yes`. For example:
 
 ```bash
 python flash.py --chip esp32c3 --firmware lite --tx 6 --rx 7 --de 5 \
   --re same --baud 9600 --mode install --port /dev/cu.usbmodem2101 --yes
 ```
 
-На Windows порт обычно имеет вид `COM3`. Если плата не входит в загрузчик
-автоматически, удерживайте BOOT при подключении USB и повторите запуск.
+On Windows the port usually looks like `COM3`. If the board does not enter the bootloader
+automatically, hold BOOT while connecting USB and run the script again.

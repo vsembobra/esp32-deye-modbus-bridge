@@ -75,5 +75,30 @@ int main() {
   CHECK(lv.load("deye_hybrid"));
   CHECK(lv.items.size() == 187);
   CHECK(!lv.load("deye_p3", 99));
+
+  // Values off the register step are rejected instead of silently rounded.
+  auto& peak = item(hv, "grid_peak_shaving_number");
+  CHECK(encode(peak, 5010, words) && words == std::vector<uint16_t>{501});
+  CHECK(!encode(peak, 5005, words));
+  {
+    JsonDocument input;
+    input.set(5005);
+    String error;
+    CHECK(!codec::encode(peak, input.as<JsonVariant>(), words, error));
+    CHECK(error.indexOf("multiple of 10") >= 0);
+  }
+  CHECK(encode(absorption, 400.3, words) && words == std::vector<uint16_t>{4003});
+  CHECK(!encode(absorption, 400.35, words));
+  CHECK(lv.load("deye_p3", 0));
+  CHECK(encode(item(lv, "grid_peak_shaving_number"), 5005, words) &&
+        words == std::vector<uint16_t>{5005});
+
+  // A filtered load keeps only the requested items and the full flow map.
+  std::vector<String> keys = {"grid_peak_shaving_switch", "battery_sensor"};
+  Profile partial;
+  CHECK(partial.load("deye_hybrid", 0, &keys));
+  CHECK(partial.items.size() == 2 && partial.layoutJson.isEmpty());
+  CHECK(partial.find("grid_peak_shaving_switch") && !partial.find("work_mode_select"));
+  CHECK(!partial.flow.soc.empty() && partial.flow.soc[0] == "battery_sensor");
   std::cout << "Profile and codec LV/HV tests passed\n";
 }
