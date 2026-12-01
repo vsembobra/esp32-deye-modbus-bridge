@@ -5,6 +5,31 @@ Settings settings;
 
 static const char* CONFIG_PATH = "/config.json";
 
+static bool validChoice(const String& profile, int variant) {
+  if (profile.isEmpty()) return variant == -1;
+  if (profile == "auto") return false;
+  if (profile == "deye_p3") return variant == 0 || variant == 1;
+  return variant == 0;
+}
+
+static InverterConfig readInverter(JsonObject inv) {
+  InverterConfig c;
+  c.name = inv["name"] | "Inverter";
+  c.addr = inv["addr"] | 1;
+  c.profile = inv["profile"] | "";
+  // Old single-phase/custom maps are unambiguous. Old p3 and Auto settings
+  // require an explicit choice: never guess the previous battery variant.
+  int fallback = inv["variant"].isUnbound() && c.profile.length() &&
+      c.profile != "auto" && c.profile != "deye_p3" ? 0 : -1;
+  int variant = inv["variant"].is<int>() ? inv["variant"].as<int>() : fallback;
+  if (!validChoice(c.profile, variant)) {
+    c.profile = "";
+    variant = -1;
+  }
+  c.variant = variant;
+  return c;
+}
+
 bool Settings::load() {
   inverters.clear();
   File f = LittleFS.open(CONFIG_PATH, "r");
@@ -30,11 +55,7 @@ bool Settings::load() {
   rs485.baud = doc["rs485"]["baud"] | rs485.baud;
 
   for (JsonObject inv : doc["inverters"].as<JsonArray>()) {
-    InverterConfig c;
-    c.name = inv["name"] | "Inverter";
-    c.addr = inv["addr"] | 1;
-    c.profile = inv["profile"] | "auto";
-    inverters.push_back(c);
+    inverters.push_back(readInverter(inv));
   }
   if (inverters.empty()) inverters.push_back(InverterConfig{});
   return true;
@@ -55,6 +76,7 @@ void Settings::toJson(JsonObject out) const {
     o["name"] = c.name;
     o["addr"] = c.addr;
     o["profile"] = c.profile;
+    o["variant"] = c.variant;
   }
 }
 
@@ -79,16 +101,26 @@ bool Settings::applyJson(JsonObject in, String& err) {
     err = "max 8 inverters";
     return false;
   }
+  std::vector<int> addresses;
   for (JsonObject inv : invs) {
-    uint8_t addr = inv["addr"] | 0;
+    int addr = inv["addr"].is<int>() ? inv["addr"].as<int>() : 0;
     const char* profile = inv["profile"];
     if (addr < 1 || addr > 247) {
       err = "modbus address must be 1..247";
       return false;
     }
-    if (!profile || (strcmp(profile, "auto") != 0 &&
-                     !LittleFS.exists(String("/profiles/") + profile + ".json"))) {
-      err = String("unknown profile: ") + (profile ? profile : "(none)");
+    for (int previous : addresses) {
+      if (addr == previous) { err = "inverter addresses must be unique"; return false; }
+    }
+    addresses.push_back(addr);
+    if (!inv["variant"].is<int>()) {
+      err = "profile variant must be an explicit integer (-1, 0 or 1)";
+      return false;
+    }
+    int variant = inv["variant"].as<int>();
+    if (!profile || !validChoice(profile, variant) ||
+        (*profile && !LittleFS.exists(String("/profiles/") + profile + ".json"))) {
+      err = "select an installed profile and its LV/HV variant, or leave it unconfigured";
       return false;
     }
   }
@@ -107,11 +139,7 @@ bool Settings::applyJson(JsonObject in, String& err) {
 
   inverters.clear();
   for (JsonObject inv : invs) {
-    InverterConfig c;
-    c.name = inv["name"] | "Inverter";
-    c.addr = inv["addr"] | 1;
-    c.profile = inv["profile"] | "auto";
-    inverters.push_back(c);
+    inverters.push_back(readInverter(inv));
   }
   if (!save()) {
     err = "failed to write /config.json";

@@ -196,6 +196,13 @@ function RuleRow({ rule, index, itemsByKey }) {
         <button class="danger" onClick={() => change(rules.value.filter((_, i) => i !== index))}>✕</button>
       </div>
       <code class="rule-expression">{description}</code>
+      {rule.gpio_level && (
+        <div class="hint gpio-level-status">
+          {rule.restore_pending && rule.enabled !== false
+            ? 'Waiting to apply the current GPIO state to the inverter'
+            : 'GPIO level control — inverter settings recover after reconnection'}
+        </div>
+      )}
       {rule.phase && (
         <div class="rule-phase">
           {rule.phase.replace(/_/g, ' ')}
@@ -523,6 +530,9 @@ function RuleEditor() {
         Actions run only after confirmed state changes. TRUE/FALSE holds reject flapping;
         cooldown postpones the next run and keeps only the latest state. An unconfirmed TRUE
         never triggers on_false. Multiple actions stop at the first error.
+        {' '}GPIO-only conditions with inverter writes also apply the current level after startup
+        and reconnection. Recovery retries inverter writes after at least 5 seconds and respects
+        longer cooldowns; relay actions are not repeated.
       </div>
     </div>
   );

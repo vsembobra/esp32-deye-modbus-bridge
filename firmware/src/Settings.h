@@ -20,7 +20,8 @@ struct Rs485Config {
 struct InverterConfig {
   String name = "Inverter";
   uint8_t addr = 1;            // modbus slave address
-  String profile = "auto";  // detect Deye family at boot, or use an explicit profile
+  String profile;             // explicit JSON map; empty until selected in System
+  int8_t variant = -1;         // -1 unconfigured; 0 base/LV, 1 p3 HV
 };
 
 class Settings {

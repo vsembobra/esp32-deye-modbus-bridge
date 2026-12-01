@@ -17,8 +17,8 @@ struct InverterRuntime {
   Profile profile;
   std::map<uint16_t, uint16_t> regs;  // last known raw register values
   uint32_t lastPoll = 0;
-  uint32_t lastDetect = 0;            // retry autodetection until the bus answers
   uint32_t lastOk = 0;                // millis of last good response
+  bool hasResponse = false;
   bool online = false;
 
   // One-shot settings read, queued by the web API and completed by tick().
@@ -27,10 +27,18 @@ struct InverterRuntime {
   std::vector<String> readKeys;
 };
 
+struct ProfileRecommendation {
+  String profile;
+  uint8_t variant = 0;
+  uint16_t deviceType = 0;
+};
+
 class ModbusEngine {
 public:
   bool begin();                       // UART + pins + load profiles
   void tick();                        // poll due inverters (called from loop)
+  // One advisory read requested by the configuration menu. Never applies it.
+  bool recommendProfile(uint8_t addr, ProfileRecommendation& out, String& err);
 
   size_t count() const { return _invs.size(); }
   InverterRuntime* inv(size_t i) { return i < _invs.size() ? &_invs[i] : nullptr; }
@@ -64,6 +72,9 @@ public:
   std::function<void(size_t inv, const std::vector<String>& changed)> onValues;
   // background poll filter (energy flow + enabled automation conditions)
   std::function<bool(size_t inv, const Item& item)> shouldPoll;
+  // GPIO-controlled settings provide a <=5 s liveness heartbeat even for maps
+  // without flow sensors. Other background items retain their own cadence.
+  std::function<bool(size_t inv, const Item& item)> fastPoll;
   std::function<void(size_t inv, const String& requestId,
                      bool ok, const String& error)> onRead;
 

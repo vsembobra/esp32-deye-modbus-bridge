@@ -58,8 +58,18 @@ private:
 
 inline void* ps_malloc(size_t size) { return std::malloc(size); }
 inline void* ps_realloc(void* ptr, size_t size) { return std::realloc(ptr, size); }
-struct LogSerial { template<class... Args> void printf(const char*, Args...) {} };
+struct LogSerial {
+  template<class... Args> void printf(const char*, Args...) {}
+  void print(const char*) {}
+  void println() {}
+};
 static LogSerial Serial;
 using SemaphoreHandle_t = void*;
 uint32_t millis();
-inline bool getLocalTime(struct tm*, uint32_t) { return false; }
+inline bool hostTimeKnown = false;
+inline struct tm hostLocalTime{};
+inline bool getLocalTime(struct tm* out, uint32_t) {
+  if (!hostTimeKnown) return false;
+  *out = hostLocalTime;
+  return true;
+}

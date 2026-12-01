@@ -44,6 +44,9 @@ ITEMS = {"ok": True, "profile": PROFILE, "name": "Inverter",
 DEVICES = []
 INPUTS = []
 RULES = []
+CONFIG = {"wifi": {"ssid": "HomeNet", "pass": ""},
+          "rs485": {"tx": 17, "rx": 18, "de": 8, "baud": 9600},
+          "inverters": [{"name": "Inverter", "addr": 1, "profile": PROFILE, "variant": 0}]}
 MIME = {".html": "text/html", ".js": "text/javascript", ".css": "text/css",
         ".svg": "image/svg+xml", ".png": "image/png"}
 
@@ -113,8 +116,7 @@ class H(BaseHTTPRequestHandler):
         if path == "/api/inputs": return self._json({"ok": True, "inputs": INPUTS})
         if path == "/api/automation": return self._json({"ok": True, "rules": RULES})
         if path == "/api/config":
-            return self._json({"ok": True, "config": {"inverters": [
-                {"name": "Inverter", "addr": 1, "profile": PROFILE}]}})
+            return self._json({"ok": True, "config": CONFIG})
         f = WWW / ("index.html" if path == "/" else path.lstrip("/"))
         if not f.is_file(): f = WWW / "index.html"
         body = f.read_bytes()
@@ -125,11 +127,17 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
-        global DEVICES, INPUTS, RULES
+        global DEVICES, INPUTS, RULES, CONFIG
         path = self.path.split("?")[0]
         n = int(self.headers.get("Content-Length", 0))
         try: body = json.loads(self.rfile.read(n) or b"{}")
         except Exception: body = {}
+        if path == "/api/profile-recommendation":
+            return self._json({"ok": True, "addr": body.get("addr"),
+                               "profile": "deye_p3", "variant": 1, "device_type": 6})
+        if path == "/api/config":
+            CONFIG = body
+            return self._json({"ok": True})
         if path == "/api/read":
             return self._json({"ok": True, "done": True, "req": body.get("req")})
         if path == "/api/expression":
@@ -156,6 +164,8 @@ class H(BaseHTTPRequestHandler):
             return self._json({"ok": True})
         if path == "/api/automation":
             RULES = [{**r, "state": r.get("state", "UNKNOWN"),
+                      "gpio_level": r.get("gpio_level", False),
+                      "restore_pending": r.get("restore_pending", False),
                       "phase": r.get("phase", "BASELINE"),
                       "confirmed_state": r.get("confirmed_state", "UNKNOWN"),
                       "remaining_s": r.get("remaining_s", 0)} for r in body.get("rules", [])]

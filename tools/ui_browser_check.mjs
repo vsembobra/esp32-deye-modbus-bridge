@@ -72,6 +72,7 @@ try {
   const pages = await fetch(`http://127.0.0.1:${activePort}/json/list`).then((r) => r.json());
   const cdp = new Cdp(pages.find((p) => p.type === 'page').webSocketDebuggerUrl);
   await cdp.open();
+  await cdp.call('Page.enable');
 
   async function view(name, width, height, mobile, systemTab = false) {
     await cdp.call('Emulation.setDeviceMetricsOverride', {
@@ -455,12 +456,124 @@ try {
     await writeFile(join(root, 'artifacts', 'ui-automation-mobile.png'), Buffer.from(shot.data, 'base64'));
   }
 
+  async function manualProfileCheck() {
+    const initial = (await fetch(`http://127.0.0.1:${port}/api/config`).then((r) => r.json())).config;
+    const injected = await cdp.call('Page.addScriptToEvaluateOnNewDocument', {source: `
+      window.__probeCount = 0; window.__offlineProbe = false; window.__savedConfig = null;
+      const nativeFetch = window.fetch.bind(window);
+      window.fetch = (path, options) => {
+        if (String(path).includes('/api/profile-recommendation')) {
+          window.__probeCount++;
+          if (window.__offlineProbe) return Promise.resolve(new Response(
+            JSON.stringify({ok:false,error:'No inverter response'}),{status:503}));
+        }
+        if (path === '/api/config' && options?.method === 'POST')
+          window.__savedConfig = JSON.parse(options.body);
+        return nativeFetch(path, options);
+      };`});
+    const evaluate = async (expression) => (await cdp.call('Runtime.evaluate',
+      {expression, returnByValue:true, awaitPromise:true})).result.value;
+    try {
+      await cdp.call('Page.navigate', {url:`http://127.0.0.1:${port}/#sys`});
+      await sleep(1300);
+      const before = await evaluate(`JSON.stringify({
+        selected:document.querySelector('.inverter-profile')?.value,
+        hint:document.querySelector('.profile-recommendation')?.textContent,
+        count:window.__probeCount, saved:window.__savedConfig,
+        options:[...document.querySelectorAll('.inverter-profile option')].map(o=>o.value)})`);
+      const first = JSON.parse(before);
+      console.log('manual-profile-initial', before);
+      if (first.selected !== 'deye_p3:0' || first.count !== 1 || first.saved ||
+          !first.hint?.includes('HV') || first.options.includes('auto'))
+        throw new Error('manual LV selection was absent/changed by advisory HV detection');
+      await evaluate(`window.__offlineProbe = true;
+        document.querySelector('.check-profile').click()`);
+      await sleep(200);
+      const offline = JSON.parse(await evaluate(`JSON.stringify({
+        selected:document.querySelector('.inverter-profile').value,
+        hint:document.querySelector('.profile-recommendation').textContent})`));
+      if (offline.selected !== 'deye_p3:0' || !offline.hint.includes('No inverter response'))
+        throw new Error('offline recommendation must leave manual selection usable');
+      await evaluate(`window.__offlineProbe = false;
+        document.querySelector('.check-profile').click()`);
+      await sleep(200);
+      await evaluate(`document.querySelector('.use-profile-recommendation').click()`);
+      await sleep(100);
+      if (await evaluate(`document.querySelector('.inverter-profile').value`) !== 'deye_p3:1')
+        throw new Error('explicit recommendation adoption did not select HV');
+      if (await evaluate('window.__savedConfig') !== null)
+        throw new Error('adoption must not save before the user presses Save');
+      await evaluate(`[...document.querySelectorAll('button')]
+        .find(b=>b.textContent==='Save and reboot').click()`);
+      await sleep(150);
+      const saved = await evaluate('JSON.stringify(window.__savedConfig)');
+      const chosen = JSON.parse(saved)?.inverters?.[0];
+      if (chosen?.profile !== 'deye_p3' || chosen.variant !== 1)
+        throw new Error('manual profile/variant missing from saved configuration');
+      await cdp.call('Page.reload');
+      await sleep(1000);
+      if (await evaluate(`document.querySelector('.inverter-profile').value`) !== 'deye_p3:1')
+        throw new Error('saved manual HV selection did not survive page reload');
+      const count = await evaluate('window.__probeCount');
+      await evaluate(`[...document.querySelectorAll('nav button')]
+        .find(b=>b.textContent==='Dashboard').click()`);
+      await sleep(500);
+      if (await evaluate('window.__probeCount') !== count)
+        throw new Error('type probing continued outside the System menu');
+      console.log('manual-profile-save', saved);
+    } finally {
+      await cdp.call('Page.removeScriptToEvaluateOnNewDocument', {identifier:injected.identifier});
+      await fetch(`http://127.0.0.1:${port}/api/config`, {method:'POST',
+        headers:{'Content-Type':'application/json'},body:JSON.stringify(initial)});
+    }
+  }
+
+  async function gpioRecoveryStatusCheck() {
+    const initial = (await fetch(`http://127.0.0.1:${port}/api/automation`).then(r=>r.json())).rules;
+    const pending = {...initial[0], expression:'gpio_4', gpio_level:true,
+      restore_pending:true, state:'FALSE',phase:'IDLE',confirmed_state:'FALSE'};
+    const save = rules => fetch(`http://127.0.0.1:${port}/api/automation`, {method:'POST',
+      headers:{'Content-Type':'application/json'},body:JSON.stringify({rules})});
+    await save([pending]);
+    const injected = await cdp.call('Page.addScriptToEvaluateOnNewDocument', {source:`
+      window.WebSocket = class {
+        static OPEN = 1;
+        constructor() { this.readyState=1; window.__statusSocket=this;
+          setTimeout(()=>this.onopen?.(),0); }
+        send() {}
+      };`});
+    try {
+      await cdp.call('Page.navigate', {url:`http://127.0.0.1:${port}/#auto`});
+      await sleep(1000);
+      let result = await cdp.call('Runtime.evaluate', {
+        expression:`document.querySelector('.gpio-level-status')?.textContent`, returnByValue:true});
+      if (!result.result.value?.includes('Waiting to apply'))
+        throw new Error('GPIO pending recovery status is missing from REST-loaded rules');
+      await cdp.call('Runtime.evaluate', {expression:`window.__statusSocket.onmessage({data:JSON.stringify({
+        t:'rule',index:0,state:'FALSE',phase:'IDLE',confirmed_state:'FALSE',gpio_level:true,
+        restore_pending:false,last_error:''})})`});
+      await sleep(100);
+      result = await cdp.call('Runtime.evaluate', {
+        expression:`document.querySelector('.gpio-level-status')?.textContent`, returnByValue:true});
+      if (!result.result.value?.includes('recover after reconnection') || result.result.value.includes('Waiting'))
+        throw new Error('WebSocket completion did not clear pending GPIO recovery status');
+      console.log('gpio-recovery-status', result.result.value);
+    } finally {
+      await cdp.call('Page.removeScriptToEvaluateOnNewDocument', {identifier:injected.identifier});
+      await save(initial);
+    }
+  }
+
+  await manualProfileCheck();
+  if (!process.argv.includes('--manual-profile-only')) {
   await view('mobile', 390, 844, true);
   await view('system-mobile', 390, 844, true, true);
   await settingsCheck();
   await inverterCheck();
   await automationCheck();
+  await gpioRecoveryStatusCheck();
   await view('desktop', 1200, 900, false);
+  }
   await cdp.call('Browser.close');
   cdp.close();
 } finally {

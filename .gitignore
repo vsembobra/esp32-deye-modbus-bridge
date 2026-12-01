@@ -5,6 +5,7 @@ __pycache__/
 
 # Gateway firmware / UI build artifacts
 /firmware/.pio/
+/firmware/src/WebAssets.generated.h
 /web/node_modules/
 /artifacts/
 /.venv-flasher/

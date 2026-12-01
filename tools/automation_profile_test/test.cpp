@@ -37,6 +37,7 @@ bool ModbusEngine::begin() {
   _invs.clear();
   _invs.emplace_back();
   _invs[0].cfg.profile = "deye_p3";
+  _invs[0].cfg.variant = 1;
   return true;
 }
 bool ModbusEngine::writeItem(size_t index, const String& key, JsonVariant value, String& error) {
@@ -53,9 +54,20 @@ bool Devices::setState(const String&, bool, String&) { return false; }
 GpioInput* GpioInputs::find(const String&) { return nullptr; }
 
 int main() {
+  // A saved manual HV profile is immediately available even with no live RTU
+  // connection. Saved actions validate now and wait for real sensor data.
+  CHECK(engine.begin());
+  CHECK(engine.inv(0)->profile.load("deye_p3", 1));
+  writeFixture(savedRule);
+  Automation offline;
+  CHECK(offline.begin() && offline.rules.size() == 1);
+  now = 1000;
+  offline.tick();
+  CHECK(writes.empty() && offline.rules[0].state == -1);
+
   CHECK(engine.begin());
   writeFixture(savedRule);
-  // The RS485 bus is not ready during boot: no variant or schema yet.
+  // Missing schema must preserve the saved rule file until a profile is available.
   Automation delayed;
   delayed.begin();
   CHECK(delayed.rules.empty());
@@ -64,8 +76,8 @@ int main() {
   CHECK(delayed.rules.empty() && writes.empty());
   CHECK(readFixture() == savedRule);
 
-  // A later RTU probe resolves HV. The 400 V action must be validated with
-  // HV limits when the saved rules are retried, and then resume normally.
+  // Supply an explicit HV schema. Retried rules must use its 400 V write
+  // limits; this test does not invoke or model automatic identity detection.
   auto* rt = engine.inv(0);
   CHECK(rt->profile.load("deye_p3", 1));
   rt->online = true;
@@ -99,5 +111,5 @@ int main() {
   replaced.tick();
   CHECK(replaced.rules.empty() && readFixture() == "[]");
   std::remove(rulesPath);
-  std::cout << "Saved automation recovery after HV detection passed\n";
+  std::cout << "Saved automation validation with explicit HV profiles passed\n";
 }

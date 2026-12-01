@@ -60,6 +60,13 @@ export async function scanWifi(start = false) {
   return req(`/api/wifiscan${start ? '?start=1' : ''}`);
 }
 
+export async function recommendProfile(addr) {
+  return req('/api/profile-recommendation', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ addr }),
+  });
+}
+
 export async function loadConfig() {
   config.value = (await req('/api/config')).config;
 }
@@ -149,7 +156,9 @@ export async function saveRules(list) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ rules: list }),
   });
-  rules.value = list;
+  // Eligibility and pending recovery are derived by the firmware. Read the
+  // normalized state after saving, even if its first WS update arrived early.
+  await loadRules();
 }
 
 export async function saveConfig(cfg) {
@@ -265,6 +274,8 @@ export function connectWs() {
               confirmed_state: msg.confirmed_state,
               last_run_s: msg.last_run_s,
               last_error: msg.last_error || undefined,
+              gpio_level: Boolean(msg.gpio_level),
+              restore_pending: Boolean(msg.restore_pending),
             }
           : rule,
       );

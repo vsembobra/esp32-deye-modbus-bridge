@@ -38,7 +38,7 @@ public:
   // confirmed state is remembered; obsolete actions are never queued.
   RuleAction update(RuleSample sample, uint32_t now, const RuleTiming& timing,
                     bool hasTrueActions, bool hasFalseActions,
-                    bool suppressInitial = true) {
+                    bool suppressInitial = true, bool allowDispatch = true) {
     sample_ = sample;
     if (sample == RuleSample::Unknown) {
       pending_ = false;  // an unobserved interval must not count as stable time
@@ -74,10 +74,10 @@ public:
       pending_ = false;
     }
 
-    if (actionPending_ && cooldownElapsed(now, timing.cooldownMs)) {
+    if (actionPending_ && allowDispatch && !pending_ && met == confirmed_ &&
+        cooldownElapsed(now, timing.cooldownMs)) {
       actionPending_ = false;
-      hasRun_ = true;
-      lastRunAt_ = now;
+      recordRun(now);
       return confirmed_ ? RuleAction::OnTrue : RuleAction::OnFalse;
     }
     return RuleAction::None;
@@ -108,6 +108,9 @@ public:
     if (!initialized_) return -1;
     return confirmed_ ? 1 : 0;
   }
+
+  // A recovery attempt must also delay subsequent ordinary edge actions.
+  void recordRun(uint32_t now) { hasRun_ = true; lastRunAt_ = now; }
 
 private:
   bool cooldownElapsed(uint32_t now, uint32_t cooldownMs) const {

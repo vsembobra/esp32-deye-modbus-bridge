@@ -1,4 +1,5 @@
 #include "WebApi.h"
+#include "WebAssets.generated.h"
 
 #include <ArduinoJson.h>
 #include <AsyncJson.h>
@@ -134,6 +135,8 @@ void pushRule(size_t index, const Rule& rule) {
       rule.machine.confirmedState() == 0 ? "FALSE" : "UNKNOWN";
   if (rule.lastRunAt) doc["last_run_s"] = rule.lastRunAt / 1000;
   doc["last_error"] = rule.lastError;
+  doc["gpio_level"] = rule.gpioLevel;
+  doc["restore_pending"] = rule.enabled && rule.restorePending;
   String out;
   serializeJson(doc, out);
   ws.textAll(out);
@@ -159,6 +162,7 @@ void handleState(AsyncWebServerRequest* req) {
     o["addr"] = rt->cfg.addr;
     o["profile"] = rt->profile.name.length() ? rt->profile.name : rt->cfg.profile;
     o["requested_profile"] = rt->cfg.profile;
+    o["variant"] = rt->cfg.variant;
     o["online"] = rt->online;
     o["items"] = rt->profile.items.size();
   }
@@ -182,6 +186,30 @@ void handleProfiles(AsyncWebServerRequest* req) {
   AsyncResponseStream* res = req->beginResponseStream("application/json");
   serializeJson(doc, *res);
   req->send(res);
+}
+
+void handleProfileRecommendation(AsyncWebServerRequest* req, JsonVariant body) {
+  if (!body["addr"].is<int>() || body["addr"].as<int>() < 1 || body["addr"].as<int>() > 247) {
+    sendError(req, 400, "Modbus address must be 1..247");
+    return;
+  }
+  int addr = body["addr"].as<int>();
+  ProfileRecommendation recommendation;
+  String err;
+  if (!engine.recommendProfile(addr, recommendation, err)) {
+    sendError(req, 503, err);
+    return;
+  }
+  JsonDocument doc;
+  doc["ok"] = true;
+  doc["addr"] = addr;
+  doc["profile"] = recommendation.profile;
+  doc["variant"] = recommendation.variant;
+  doc["device_type"] = recommendation.deviceType;
+  auto* response = req->beginResponseStream("application/json");
+  response->addHeader("Cache-Control", "no-store");
+  serializeJson(doc, *response);
+  req->send(response);
 }
 
 void handleWifiScan(AsyncWebServerRequest* req) {
@@ -253,6 +281,7 @@ void handleGetItems(AsyncWebServerRequest* req) {
   doc["ok"] = true;
   doc["profile"] = rt->profile.name.length() ? rt->profile.name : rt->cfg.profile;
   doc["requested_profile"] = rt->cfg.profile;
+  doc["variant"] = rt->cfg.variant;
   doc["name"] = rt->cfg.name;
   if (rt->profile.layoutJson.length())
     doc["layout"] = serialized(rt->profile.layoutJson);
@@ -631,6 +660,7 @@ void onWsEvent(AsyncWebSocket*, AsyncWebSocketClient* client,
 void webapi::begin() {
   engine.onValues = pushValues;
   engine.shouldPoll = pollInBackground;
+  engine.fastPoll = [](size_t idx, const Item& item) { return automation.pollsWrite(idx, item.key); };
   engine.onRead = pushRead;
   devices.onChange = pushDevice;
   inputs.onChange = pushInput;
@@ -665,6 +695,9 @@ void webapi::begin() {
     server.addHandler(h);
   };
   jsonPost("/api/config", [](AsyncWebServerRequest* r, JsonVariant v) { handlePostConfig(r, v); }, 8192);
+  jsonPost("/api/profile-recommendation", [](AsyncWebServerRequest* r, JsonVariant v) {
+    handleProfileRecommendation(r, v);
+  }, 128);
   jsonPost("/api/unlock", [](AsyncWebServerRequest* r, JsonVariant v) {
     bool ok = v["password"].is<const char*>() &&
               settings.uiPassword == v["password"].as<const char*>();
@@ -688,15 +721,27 @@ void webapi::begin() {
     r->send(r->beginResponse(200, "application/json", "{\"ok\":true}"));
   }, 1024);
 
-  // static UI; anything unknown falls back to index.html (SPA + captive portal)
-  server.serveStatic("/", LittleFS, "/www/")
-      .setDefaultFile("index.html")
-      .setCacheControl("no-cache");  // hashed assets still 200-fast, index always fresh
-  server.onNotFound([](AsyncWebServerRequest* req) {
+  // Ship the UI with the application so app-only updates also deliver new
+  // controls while preserving config, rules and profiles stored on LittleFS.
+  auto sendAsset = [](AsyncWebServerRequest* req, const embeddedWeb::Asset* asset) {
+    auto* response = req->beginResponse(200, asset->mime, asset->data, asset->size);
+    response->addHeader("Content-Encoding", "gzip");
+    response->addHeader("Cache-Control", "no-cache");
+    req->send(response);
+  };
+  server.on("/", HTTP_GET, [sendAsset](AsyncWebServerRequest* req) {
+    sendAsset(req, embeddedWeb::find("/"));
+  });
+  for (const auto& asset : embeddedWeb::assets) {
+    server.on(asset.path, HTTP_GET, [asset, sendAsset](AsyncWebServerRequest* req) {
+      sendAsset(req, &asset);
+    });
+  }
+  server.onNotFound([sendAsset](AsyncWebServerRequest* req) {
     if (req->url().startsWith("/api/")) {
       sendError(req, 404, "unknown endpoint");
     } else {
-      req->send(LittleFS, "/www/index.html", "text/html");
+      sendAsset(req, embeddedWeb::find("/"));
     }
   });
 

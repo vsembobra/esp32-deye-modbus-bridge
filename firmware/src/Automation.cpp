@@ -132,6 +132,32 @@ bool compileExpression(size_t inv, const String& source, Expression& expression,
   return true;
 }
 
+bool hasWrites(const std::vector<Action>& actions) {
+  for (const auto& action : actions) if (action.write) return true;
+  return false;
+}
+
+void configureGpioLevel(Rule& rule) {
+  if (!rule.expressionRule) return;
+  const auto variables = rule.expression.variables();
+  if (variables.empty()) return;
+  for (const auto& variable : variables) if (!inputs.find(variable)) return;
+  for (const auto* actions : {&rule.onTrue, &rule.onFalse}) {
+    for (const auto& action : *actions) {
+      if (!action.write) continue;
+      bool present = false;
+      for (const auto& link : rule.targetLinks) if (link.inv == action.inv) present = true;
+      if (!present) {
+        Rule::TargetLink link;
+        link.inv = action.inv;
+        rule.targetLinks.push_back(link);
+      }
+    }
+  }
+  rule.gpioLevel = !rule.targetLinks.empty();
+  rule.restorePending = rule.gpioLevel;
+}
+
 const char* stateName(int state) {
   if (state > 0) return "TRUE";
   if (state == 0) return "FALSE";
@@ -211,18 +237,26 @@ bool runAction(const Action& action, String& err) {
   return engine.writeItem(action.inv, action.key, value.as<JsonVariant>(), err);
 }
 
-void runActions(Rule& rule, const std::vector<Action>& actions) {
+bool runActions(Rule& rule, const std::vector<Action>& actions, bool writesOnly = false) {
   rule.lastError = "";
   for (const auto& action : actions) {
+    if (writesOnly && !action.write) continue;
     String err;
-    if (!runAction(action, err)) {
+    bool available = true;
+    if (rule.gpioLevel && action.write) {
+      auto* target = engine.inv(action.inv);
+      available = target && target->online;
+      if (!available) err = "inverter unavailable; waiting to apply current GPIO state";
+    }
+    if (!available || !runAction(action, err)) {
       rule.lastError = err;
       Serial.printf("[automation] rule '%s' action failed: %s\n",
                     rule.name.c_str(), err.c_str());
-      return;  // do not run later actions after a failed write/command
+      return false;  // do not run later actions after a failed write/command
     }
   }
   Serial.printf("[automation] rule '%s' actions completed\n", rule.name.c_str());
+  return true;
 }
 
 }  // namespace
@@ -257,6 +291,8 @@ void Automation::toJson(JsonArray out) const {
       window["to"] = rule.to;
     }
     json["state"] = stateName(rule.state);
+    json["gpio_level"] = rule.gpioLevel;
+    json["restore_pending"] = rule.enabled && rule.restorePending;
     json["phase"] = rule.enabled
         ? phaseName(rule.machine.phase(millis(), rule.timing())) : "DISABLED";
     json["remaining_s"] = (rule.machine.remainingMs(millis(), rule.timing()) + 999) / 1000;
@@ -374,9 +410,11 @@ bool Automation::applyJson(JsonArray in, String& err) {
         }
       }
     }
+    configureGpioLevel(rule);
     next.push_back(std::move(rule));
   }
   rules = std::move(next);
+  _restoreCursor = 0;
   if (!save()) {
     err = "failed to write rules file";
     return false;
@@ -414,8 +452,19 @@ bool Automation::usesInput(const String& id) const {
   return false;
 }
 
+bool Automation::pollsWrite(size_t inv, const String& key) const {
+  for (const auto& rule : rules) {
+    if (!rule.enabled || !rule.gpioLevel) continue;
+    for (const auto* actions : {&rule.onTrue, &rule.onFalse})
+      for (const auto& action : *actions)
+        if (action.write && action.inv == inv && action.key == key) return true;
+  }
+  return false;
+}
+
 void Automation::tick() {
   uint32_t now = millis();
+  bool restored = false;
   if (_loadPending && now - _lastLoadRetry >= 5000) {
     load();
     now = millis();
@@ -423,9 +472,13 @@ void Automation::tick() {
   for (size_t index = 0; index < rules.size(); index++) {
     Rule& rule = rules[index];
     const int oldState = rule.state;
+    const bool oldRestore = rule.restorePending;
     if (!rule.enabled) {
       rule.machine.reset();
       rule.state = -1;
+      rule.gpioSample = -1;
+      rule.actionAttempted = false;
+      rule.restorePending = rule.gpioLevel;
       if (oldState != -1 || rule.notifiedPhase != -2) {
         if (onRule) onRule(index, rule);
         rule.notifiedPhase = -2;
@@ -447,23 +500,78 @@ void Automation::tick() {
     }
     rule.state = sample == RuleSample::True ? 1 : sample == RuleSample::False ? 0 : -1;
 
+    if (rule.gpioLevel) {
+      for (auto& link : rule.targetLinks) {
+        auto* target = engine.inv(link.inv);
+        bool online = target && target->online;
+        if (online != link.online) rule.restorePending = true;
+        link.online = online;
+      }
+      if (rule.gpioSample != rule.state) {
+        rule.gpioSample = rule.state;
+        rule.gpioSince = now;
+      }
+      if (rule.state < 0) rule.restorePending = true;
+    }
+
     const bool hasTrueActions = rule.expressionRule ? !rule.onTrue.empty() : true;
     const bool hasFalseActions = rule.expressionRule && !rule.onFalse.empty();
+    const uint32_t qualificationMs = (rule.state > 0 ? rule.holdS : rule.releaseS) * 1000U;
+    const bool qualified = !rule.gpioLevel ||
+        (rule.state >= 0 && now - rule.gpioSince >= qualificationMs);
     RuleAction action = rule.machine.update(sample, now, rule.timing(),
-        hasTrueActions, hasFalseActions, rule.expressionRule);
+        hasTrueActions, hasFalseActions, rule.expressionRule, qualified);
+    bool attempted = false;
     if (action == RuleAction::OnTrue) {
       rule.lastRunAt = now;
-      if (rule.expressionRule) runActions(rule, rule.onTrue);
-      else runActions(rule, {rule.then});
+      attempted = rule.actionAttempted = true;
+      bool ok = rule.expressionRule ? runActions(rule, rule.onTrue) : runActions(rule, {rule.then});
+      if (rule.gpioLevel) rule.restorePending = !ok && hasWrites(rule.onTrue);
     } else if (action == RuleAction::OnFalse) {
       rule.lastRunAt = now;
-      runActions(rule, rule.onFalse);
+      attempted = rule.actionAttempted = true;
+      bool ok = runActions(rule, rule.onFalse);
+      if (rule.gpioLevel) rule.restorePending = !ok && hasWrites(rule.onFalse);
+    }
+
+    // Reconcile only the latest stable GPIO level. Successful normal edges
+    // already applied their writes; recovery never repeats relay commands.
+    if (rule.gpioLevel && rule.restorePending && !attempted && rule.state >= 0) {
+      const auto phase = rule.machine.phase(now, rule.timing());
+      const uint32_t stableMs = (rule.state ? rule.holdS : rule.releaseS) * 1000U;
+      bool stable = now - rule.gpioSince >= stableMs &&
+          rule.machine.confirmedState() == rule.state &&
+          phase != RulePhase::PendingTrue && phase != RulePhase::PendingFalse &&
+          phase != RulePhase::Cooldown;
+      const auto& actions = rule.state ? rule.onTrue : rule.onFalse;
+      if (stable && !hasWrites(actions)) {
+        rule.restorePending = false;
+        rule.lastError = "";
+      } else if (stable) {
+        bool online = true;
+        for (const auto& item : actions) {
+          if (!item.write) continue;
+          auto* target = engine.inv(item.inv);
+          if (!target || !target->online) online = false;
+        }
+        const uint32_t interval = rule.cooldownS > 5 ? rule.cooldownS * 1000U : 5000U;
+        if (online && !restored && index >= _restoreCursor &&
+            (!rule.actionAttempted || now - rule.lastRunAt >= interval)) {
+          bool ok = runActions(rule, actions, true);
+          rule.restorePending = !ok;
+          rule.lastRunAt = now;
+          attempted = rule.actionAttempted = true;
+          rule.machine.recordRun(now);
+          restored = true;
+          _restoreCursor = (index + 1) % rules.size();
+        }
+      }
     }
 
     const RulePhase phase = rule.machine.phase(now, rule.timing());
     const bool changing = phase == RulePhase::PendingTrue ||
         phase == RulePhase::PendingFalse || phase == RulePhase::Cooldown;
-    if (action != RuleAction::None || oldState != rule.state ||
+    if (attempted || oldRestore != rule.restorePending || oldState != rule.state ||
         rule.notifiedPhase != (int)phase ||
         (changing && (uint32_t)(now - rule.lastNotify) >= 1000)) {
       if (onRule) onRule(index, rule);
@@ -471,4 +579,5 @@ void Automation::tick() {
       rule.lastNotify = now;
     }
   }
+  if (!restored) _restoreCursor = 0;
 }

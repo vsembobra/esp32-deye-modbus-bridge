@@ -153,6 +153,22 @@ void millisRollover() {
         "hold is safe across millis rollover");
 }
 
+void staleCooldownWaitsForCurrentLevel() {
+  RuleStateMachine machine;
+  RuleTiming timing{0, 100, 1000};
+  step(machine, RuleSample::False, 0, timing);
+  check(step(machine, RuleSample::True, 1, timing) == RuleAction::OnTrue,
+        "initial confirmed edge runs");
+  step(machine, RuleSample::False, 2, timing);
+  step(machine, RuleSample::False, 102, timing);
+  timing.holdMs = 200;
+  step(machine, RuleSample::True, 990, timing);
+  check(step(machine, RuleSample::True, 1001, timing) == RuleAction::None,
+        "expired cooldown never dispatches old FALSE while TRUE is pending");
+  check(step(machine, RuleSample::True, 1190, timing) == RuleAction::OnTrue,
+        "only the current qualified level runs after its hold");
+}
+
 int main() {
   cancelledTrueDoesNotRunFalse();
   trueHoldMustBeContinuous();
@@ -163,6 +179,7 @@ int main() {
   baselineAndLegacyCompatibility();
   zeroTimersAndReset();
   millisRollover();
+  staleCooldownWaitsForCurrentLevel();
   std::cout << (failures ? "FAILED" : "ALL AUTOMATION TESTS PASSED") << "\n";
   return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }

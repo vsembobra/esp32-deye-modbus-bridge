@@ -1,16 +1,60 @@
 // System tab: Wi-Fi, RS485, timezone and the inverter list.
 // Saving reboots the gateway because bus and network settings apply at boot.
-import { useEffect, useState } from 'preact/hooks';
-import { config, profiles, status, saveConfig, scanWifi, toast } from '../store.js';
+import { useEffect, useRef, useState } from 'preact/hooks';
+import { config, profiles, status, saveConfig, scanWifi, recommendProfile, toast } from '../store.js';
+
+function profileLabel(profile, variant) {
+  if (profile === 'deye_p3') return variant === 1 ? 'Deye — 3-phase HV' : 'Deye — 3-phase LV';
+  if (profile === 'deye_hybrid') return 'Deye — single-phase';
+  return profile;
+}
 
 export function System() {
   const [cfg, setCfg] = useState(null);
   const [networks, setNetworks] = useState([]);
   const [scanning, setScanning] = useState(false);
   const [manualWifi, setManualWifi] = useState(false);
+  const [recommendations, setRecommendations] = useState({});
+  const mounted = useRef(true);
+  const checking = useRef(new Set());
 
   useEffect(() => {
-    if (config.value && !cfg) setCfg(structuredClone(config.value));
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+
+  async function checkProfile(addr) {
+    if (checking.current.has(addr)) return;
+    const publish = (result) => {
+      if (mounted.current) setRecommendations((current) => ({ ...current, [addr]: result }));
+    };
+    if (!Number.isInteger(addr) || addr < 1 || addr > 247) {
+      publish({ error: 'Modbus address must be 1..247' });
+      return;
+    }
+    checking.current.add(addr);
+    publish({ loading: true });
+    try {
+      publish(await recommendProfile(addr));
+    } catch (e) {
+      publish({ error: e.message });
+    } finally {
+      checking.current.delete(addr);
+    }
+  }
+
+  useEffect(() => {
+    if (!config.value) return;
+    const saved = structuredClone(config.value);
+    setCfg(saved);
+    let active = true;
+    (async () => {
+      for (const inv of saved.inverters) {
+        if (!active) break;
+        await checkProfile(inv.addr);
+      }
+    })();
+    return () => { active = false; };
   }, [config.value]);
 
   async function scan() {
@@ -42,6 +86,10 @@ export function System() {
     set({ inverters: cfg.inverters.map((x, j) => (j === i ? { ...x, ...patch } : x)) });
   const currentSsid = cfg.wifi?.ssid || '';
   const ssidListed = networks.some((network) => network.ssid === currentSsid);
+  const choices = profiles.value.flatMap((profile) =>
+    (profile === 'deye_p3' ? [0, 1] : [0]).map((variant) => ({
+      key: `${profile}:${variant}`, profile, variant, label: profileLabel(profile, variant),
+    })));
 
   async function save() {
     try {
@@ -112,18 +160,29 @@ export function System() {
 
       <div class="card">
         <h3>Inverters</h3>
-        {cfg.inverters.map((inv, i) => (
+        <div class="hint">Choose a profile once and save it. Recommendations never change your selection.
+          Type checks use the currently saved RS485 settings.</div>
+        {cfg.inverters.map((inv, i) => {
+          const recommendation = recommendations[inv.addr];
+          const available = recommendation?.profile && choices.some((choice) =>
+            choice.profile === recommendation.profile && choice.variant === recommendation.variant);
+          return (
           <div key={i}>
             <div class="form-grid">
               <input placeholder="Name" value={inv.name}
                 onInput={(e) => setInv(i, { name: e.target.value })} />
               <input type="number" min="1" max="247" title="Modbus address" value={inv.addr}
                 onInput={(e) => setInv(i, { addr: +e.target.value })} />
-              <select value={inv.profile}
-                onChange={(e) => setInv(i, { profile: e.target.value })}>
-                <option value="auto">Auto (recommended)</option>
-                {profiles.value.map((p) => (
-                  <option key={p} value={p}>{p}</option>
+              <select class="inverter-profile" aria-label="Inverter profile"
+                value={inv.profile && inv.variant >= 0 ? `${inv.profile}:${inv.variant}` : ''}
+                onChange={(e) => {
+                  const choice = choices.find((option) => option.key === e.target.value);
+                  setInv(i, choice ? { profile: choice.profile, variant: choice.variant }
+                    : { profile: '', variant: -1 });
+                }}>
+                <option value="">Select profile…</option>
+                {choices.map((choice) => (
+                  <option key={choice.key} value={choice.key}>{choice.label}</option>
                 ))}
               </select>
               <button class="danger" disabled={cfg.inverters.length <= 1}
@@ -131,19 +190,32 @@ export function System() {
                 ✕
               </button>
             </div>
-            {inv.profile === 'auto' && status.value?.inverters?.[i]?.profile && (
-              <div class="hint detected-profile">
-                Detected: {status.value.inverters[i].profile}
+            <div class="hint profile-recommendation">
+              {recommendation?.loading ? 'Checking inverter type…' : recommendation?.error
+                ? `${recommendation.error}. You can select a profile manually.`
+                : recommendation?.profile
+                  ? `Recommended: ${profileLabel(recommendation.profile, recommendation.variant)}
+                     (type 0x${Number(recommendation.device_type).toString(16).padStart(4, '0')})`
+                  : 'Select a profile manually or check the connected inverter.'}
+              <div class="profile-probe-actions">
+                <button class="check-profile" disabled={recommendation?.loading}
+                  onClick={() => checkProfile(inv.addr)}>Check again</button>
+                {available && <button class="use-profile-recommendation"
+                  onClick={() => setInv(i, { profile: recommendation.profile, variant: recommendation.variant })}>
+                  Use recommendation
+                </button>}
               </div>
-            )}
+            </div>
           </div>
-        ))}
+          );
+        })}
         <button
           onClick={() =>
             set({
               inverters: [
                 ...cfg.inverters,
-                { name: `Inverter ${cfg.inverters.length + 1}`, addr: cfg.inverters.length + 1, profile: 'auto' },
+                { name: `Inverter ${cfg.inverters.length + 1}`, addr: cfg.inverters.length + 1,
+                  profile: '', variant: -1 },
               ],
             })
           }

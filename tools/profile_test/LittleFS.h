@@ -27,7 +27,10 @@ struct HostLittleFS {
   File open(const String& path, const char* mode) {
     if (path == "/automation.json")
       return File("artifacts/host_tests/automation-profile.json", mode);
+    if (path == "/config.json")
+      return File("artifacts/host_tests/settings-profile.json", mode);
     return File((std::string("firmware/data") + path.c_str()).c_str(), mode);
   }
+  bool exists(const String& path) { return static_cast<bool>(open(path, "r")); }
 };
 static HostLittleFS LittleFS;

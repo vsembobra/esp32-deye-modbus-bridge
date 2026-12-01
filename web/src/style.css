@@ -433,3 +433,4 @@ button.save { background: var(--green); border-color: var(--green); color: #0612
   max-width: 90vw;
 }
 .toast.err { border-color: var(--red); color: var(--red); }
+.profile-probe-actions { display: flex; gap: 8px; flex-wrap: wrap; margin: 8px 0; }

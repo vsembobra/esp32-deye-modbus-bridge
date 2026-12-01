@@ -53,6 +53,15 @@ struct Rule {
   uint32_t lastRunAt = 0;      // millis of the latest action run, zero if none
   String lastError;
 
+  // Runtime-only GPIO level reconciliation. No historical command queue.
+  struct TargetLink { uint8_t inv; bool online = false; };
+  bool gpioLevel = false;
+  bool restorePending = false;
+  int gpioSample = -1;
+  uint32_t gpioSince = 0;
+  bool actionAttempted = false;
+  std::vector<TargetLink> targetLinks;
+
   RuleTiming timing() const {
     return {holdS * 1000U, releaseS * 1000U, cooldownS * 1000U};
   }
@@ -69,6 +78,7 @@ public:
   bool preview(size_t inv, const String& source, Value& result, String& err) const;
   bool usesDevice(const String& id) const;
   bool usesInput(const String& id) const;
+  bool pollsWrite(size_t inv, const String& key) const;
 
   std::vector<Rule> rules;
   std::function<void(size_t index, const Rule&)> onRule;
@@ -76,6 +86,7 @@ public:
 private:
   bool _loadPending = false;
   uint32_t _lastLoadRetry = 0;
+  size_t _restoreCursor = 0;
 };
 
 const char* automationPhaseName(RulePhase phase);

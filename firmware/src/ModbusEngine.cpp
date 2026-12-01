@@ -163,66 +163,52 @@ bool writeMultiple(uint8_t addr, uint16_t start, const uint16_t* vals, uint16_t 
   return off >= 0 && memcmp(resp + off + 2, req + 2, 4) == 0;  // same start + count
 }
 
-// Like ha-solarman, register 0 selects both the map and its model variant.
-String detectProfile(SemaphoreHandle_t mutex, uint8_t addr, uint8_t& variant) {
-  variant = 0;
-  uint16_t word = 0;
-  if (readHoldingLocked(mutex, addr, 0x0000, 1, &word)) {
-    Serial.printf("[engine] autodetect addr=%u device=0x%04X\n", addr, word);
-    switch (word) {
-      case 0x0003:  // Single-Phase Hybrid Inverter
-      case 0x0300:
-      case 0x0103:  // Off-Grid Inverter: use the single-phase map
-        return "deye_hybrid";
-      case 0x0005:  // LV 3-Phase Hybrid Inverter
-      case 0x0500:
-        return "deye_p3";
-      case 0x0006:  // HV 3-Phase Hybrid Inverter
-      case 0x0007:  // HV 3-Phase Inverter 6-15 kW
-      case 0x0600:
-      case 0x0008:  // HV 3-Phase Inverter 20-50 kW
-      case 0x0601:
-        variant = 1;
-        return "deye_p3";
-      default:
-        break;
-    }
-  }
-
-  // Device Phases: low nibble is 1 for hybrid and 3 for p3. The high nibble
-  // holds the MPPT count; requiring it avoids mistaking an unrelated register
-  // for a valid phase word on the other profile.
-  bool hybrid = false, p3 = false;
-  delay(1);
-  if (readHoldingLocked(mutex, addr, 0x0012, 1, &word)) {
-    Serial.printf("[engine] autodetect addr=%u phase@0x0012=0x%04X\n", addr, word);
-    hybrid = (word & 0x000F) == 1 && ((word >> 8) & 0x0F) >= 1;
-  }
-  delay(1);
-  if (readHoldingLocked(mutex, addr, 0x0016, 1, &word)) {
-    Serial.printf("[engine] autodetect addr=%u phase@0x0016=0x%04X\n", addr, word);
-    p3 = (word & 0x000F) == 3 && ((word >> 8) & 0x0F) >= 1;
-  }
-  if (hybrid && !p3) return "deye_hybrid";
-  // Three phases alone cannot distinguish the LV/HV scale and write limits.
-  Serial.printf("[engine] autodetect addr=%u: waiting for a known device family\n", addr);
-  return "";
-}
-
 }  // namespace
 
-bool ModbusEngine::loadProfile(InverterRuntime& rt) {
-  String selected = rt.cfg.profile;
-  uint8_t variant = 0;
-  if (selected == "auto" || selected == "deye_p3") {
-    rt.lastDetect = millis();
-    String detected = detectProfile(_mutex, rt.cfg.addr, variant);
-    // An explicit p3 map still needs automatic LV/HV selection. A different
-    // family is not sufficient evidence to use p3 voltage/write coefficients.
-    if (selected == "deye_p3" && detected != "deye_p3") return false;
-    selected = detected;
+bool ModbusEngine::recommendProfile(uint8_t addr, ProfileRecommendation& out, String& err) {
+  out = ProfileRecommendation{};
+  if (addr < 1 || addr > 247) {
+    err = "Modbus address must be 1..247";
+    return false;
   }
-  return selected.length() && rt.profile.load(selected.c_str(), variant);
+  uint16_t device = 0;
+  if (!readHoldingLocked(_mutex, addr, 0, 1, &device)) {
+    err = "No response to the type check, or the RS485 bus is busy";
+    return false;
+  }
+  ProfileRecommendation result;
+  result.deviceType = device;
+  switch (device) {
+    case 0x0003:
+    case 0x0300:
+    case 0x0103:
+      result.profile = "deye_hybrid";
+      break;
+    case 0x0005:
+    case 0x0500:
+      result.profile = "deye_p3";
+      break;
+    case 0x0006:
+    case 0x0007:
+    case 0x0600:
+    case 0x0008:
+    case 0x0601:
+      result.profile = "deye_p3";
+      result.variant = 1;
+      break;
+    default:
+      err = "Unknown inverter type; select a profile manually";
+      return false;
+  }
+  out = std::move(result);
+  return true;
+}
+
+bool ModbusEngine::loadProfile(InverterRuntime& rt) {
+  const auto& cfg = rt.cfg;
+  if (cfg.profile.isEmpty() || cfg.profile == "auto" || cfg.variant < 0 ||
+      (cfg.profile == "deye_p3" ? cfg.variant > 1 : cfg.variant != 0)) return false;
+  return rt.profile.load(cfg.profile.c_str(), cfg.variant);
 }
 
 bool ModbusEngine::begin() {
@@ -278,6 +264,7 @@ bool ModbusEngine::readGroup(InverterRuntime& rt, uint16_t start, uint16_t count
   for (uint16_t i = 0; i < count; i++)
     rt.regs[start + i] = buf[i];
   rt.lastOk = millis();
+  rt.hasResponse = true;
   return true;
 }
 
@@ -376,9 +363,13 @@ void ModbusEngine::pollInverter(InverterRuntime& rt, size_t idx) {
     bool forced = readPending &&
         std::find(readKeys.begin(), readKeys.end(), it.key) != readKeys.end();
     bool subscribed = std::find(groups.begin(), groups.end(), it.group) != groups.end();
-    bool background = shouldPoll && shouldPoll(idx, it);
+    bool fast = fastPoll && fastPoll(idx, it);
+    bool background = fast || (shouldPoll && shouldPoll(idx, it));
     if (!forced && !subscribed && !background) continue;
     uint32_t interval = subscribed && it.interval > 10 ? 10 : it.interval;
+    // GPIO-controlled write targets also provide liveness for custom maps
+    // without flow sensors; their settings interval may otherwise be minutes.
+    if (fast && interval > 5) interval = 5;
     if (!forced && it.lastRead && (now - it.lastRead) < interval * 1000UL) continue;
     due.push_back(&it);
     for (uint16_t a : it.regs) addrs.push_back(a);
@@ -415,7 +406,7 @@ void ModbusEngine::pollInverter(InverterRuntime& rt, size_t idx) {
     g = e + 1;
     if (g < addrs.size()) delay(1);  // let a waiting TCP task acquire the bus
   }
-  rt.online = anyOk || (now - rt.lastOk) < OFFLINE_AFTER_MS;
+  rt.online = anyOk || (rt.hasResponse && (now - rt.lastOk) < OFFLINE_AFTER_MS);
 
   // 3) Decode only items whose registers were all refreshed successfully.
   codec::RegReader rd = [&rt](uint16_t addr, uint16_t& out) {
@@ -507,13 +498,6 @@ void ModbusEngine::tick() {
     if (!modelLock) return;
     InverterRuntime& rt = _invs[i];
     rt.lastPoll = now;
-    if ((rt.cfg.profile == "auto" || rt.cfg.profile == "deye_p3") &&
-        rt.profile.items.empty() &&
-        now - rt.lastDetect >= 5000) {
-      if (loadProfile(rt))
-        Serial.printf("[engine] %s: detected %s variant=%u on retry\n",
-                      rt.cfg.name.c_str(), rt.profile.getName(), rt.profile.variant);
-    }
     pollInverter(rt, i);
     return;  // one inverter per tick keeps loop() responsive
   }
@@ -632,6 +616,7 @@ bool ModbusEngine::writeItem(size_t idx, const String& key, JsonVariant value, S
   }
   if (ok) {
     rt->lastOk = millis();
+    rt->hasResponse = true;
     rt->online = true;
     // refresh decoded value from the verified registers
     codec::RegReader rd = [&rt](uint16_t addr, uint16_t& out) {
