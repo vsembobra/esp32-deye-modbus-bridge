@@ -1,4 +1,6 @@
 #include "Codec.h"
+#include <algorithm>
+#include <cmath>
 
 namespace codec {
 
@@ -308,7 +310,17 @@ bool encode(const Item& it, JsonVariant in, std::vector<uint16_t>& out, String& 
         err = "numeric value expected";
         return false;
       }
-      int64_t signedRaw = (int64_t)llround(raw);
+      // Never round silently: on a 10 W register 5005 W would become 5010 W
+      // and the read-back check would still pass.
+      const double nearest = std::round(raw);
+      if (std::fabs(raw - nearest) > 1e-6 * std::max(1.0, std::fabs(raw))) {
+        const double step = std::fabs(it.scale != 0 ? it.scale : 1);
+        err = "value must be a multiple of " +
+              String(step, step >= 1 ? 0 : step >= 0.1 ? 1 : step >= 0.01 ? 2 : 3);
+        if (it.uom.length()) err += " " + it.uom;
+        return false;
+      }
+      int64_t signedRaw = (int64_t)nearest;
       // YAML range limits apply to the raw register, before scale/offset.
       if (it.range.set &&
           (signedRaw < (int64_t)it.range.min || signedRaw > (int64_t)it.range.max)) {

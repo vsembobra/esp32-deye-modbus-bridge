@@ -447,3 +447,18 @@ button.save { background: var(--green); border-color: var(--green); color: #0612
 .rule-phase.phase-waiting_for_inverter, .rule-phase.phase-cooldown { color: var(--amber); }
 .rule-phase.phase-waiting_for_data, .rule-phase.phase-baseline,
 .rule-phase.phase-disabled { color: var(--dim); }
+
+/* rule editor */
+.rule-row.editing { outline: 1px solid var(--accent); border-radius: 8px; }
+.rule-head .rule-edit, .rule-head .rule-copy { padding: 2px 8px; font-size: 12px; }
+.templates { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 6px 0 10px; }
+.templates .template { font-size: 12px; padding: 4px 8px; }
+.suggestion-group { display: block; font-style: normal; font-size: 10px; color: var(--dim); }
+.action-row .action-limits { grid-column: 1 / -1; margin: 0; }
+.rule-buttons { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; margin-top: 8px; }
+.dry-run { margin-top: 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px;
+  font-size: 13px; display: grid; gap: 4px; }
+.dry-run-row { overflow-wrap: anywhere; }
+.rule-compat { margin-top: 6px; }
+.rule-compat.ok { color: var(--green); }
+.rule-compat-row { font-size: 12px; margin-top: 4px; overflow-wrap: anywhere; }

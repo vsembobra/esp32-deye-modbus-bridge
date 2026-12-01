@@ -1,7 +1,41 @@
-// System tab: Wi-Fi, RS485, timezone and the inverter list.
+// System tab: Wi-Fi, RS485, timezone and the inverter (one per gateway).
 // Saving reboots the gateway because bus and network settings apply at boot.
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { config, profiles, status, saveConfig, scanWifi, recommendProfile, toast } from '../store.js';
+import {
+  config, profiles, status, rules, saveConfig, scanWifi, recommendProfile, checkProfileRules, toast,
+} from '../store.js';
+
+// Before switching the inverter type, show which automation rules would stop
+// running with the new profile (missing parameter, value out of range...).
+function RuleCompatibility({ saved, draft }) {
+  const [result, setResult] = useState(null);
+  const changed = draft?.profile && draft.variant >= 0 &&
+    (draft.profile !== saved?.profile || draft.variant !== saved?.variant);
+  const count = rules.value.length;
+  useEffect(() => {
+    if (!changed || !count) { setResult(null); return undefined; }
+    let active = true;
+    setResult({ loading: true });
+    checkProfileRules(draft.profile, draft.variant)
+      .then((data) => { if (active) setResult(data); })
+      .catch((e) => { if (active) setResult({ error: e.message }); });
+    return () => { active = false; };
+  }, [changed, draft?.profile, draft?.variant, count]);
+  if (!changed || !count || !result) return null;
+  if (result.loading) return <div class="hint rule-compat">Checking automation rules for the new type…</div>;
+  if (result.error) return <div class="rule-error rule-compat">Rule check failed: {result.error}</div>;
+  const failing = (result.rules || []).filter((rule) => !rule.ok);
+  if (!failing.length) {
+    return <div class="hint rule-compat ok">All {result.rules.length} automation rules work with this type.</div>;
+  }
+  return (
+    <div class="banner rule-compat">
+      <strong>{failing.length} of {result.rules.length} automation rules will stop running with
+        this type.</strong> They are kept and shown as invalid; edit them after the change.
+      {failing.map((rule) => <div class="rule-compat-row">{rule.name}: {rule.error}</div>)}
+    </div>
+  );
+}
 
 function profileLabel(profile, variant) {
   if (profile === 'deye_p3') return variant === 1 ? 'Deye — 3-phase HV' : 'Deye — 3-phase LV';
@@ -187,6 +221,7 @@ export function System() {
                 ))}
               </select>
             </div>
+            <RuleCompatibility saved={config.value?.inverters?.[0]} draft={inv} />
             <div class="hint profile-recommendation">
               {recommendation?.loading ? 'Checking inverter type…' : recommendation?.error
                 ? `${recommendation.error}. You can select a profile manually.`

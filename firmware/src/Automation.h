@@ -15,7 +15,13 @@
 //   event — run a branch once per confirmed change; the first state after
 //           boot only sets the baseline. Legacy {when, then} rules use it.
 // A time window is part of the condition: outside it the rule is FALSE,
-// without a valid clock it is UNKNOWN.
+// without a valid clock it is UNKNOWN. The clock is NTP or, without
+// internet, the inverter's own clock (date_time_datetime).
+//
+// Besides profile item keys and GPIO input ids, expressions may use
+//   soc, pv_power, grid_power, load_power, battery_power, generator_power
+//     — the same on every Deye profile (taken from its energy-flow map),
+//   hour (0-23), minute (0-59), weekday (1 = Monday ... 7 = Sunday).
 //
 // One gateway serves one inverter, so "inv" is always 0.
 #include <Arduino.h>
@@ -25,6 +31,11 @@
 #include "Expression.h"
 #include "RuleStateMachine.h"
 #include "StateReconciler.h"
+
+class Profile;
+
+// Polled in the background as the fallback clock for windows/time variables.
+constexpr const char* INVERTER_CLOCK_KEY = "date_time_datetime";
 
 struct Condition {
   uint8_t inv = 0;
@@ -111,6 +122,16 @@ public:
   bool usesInput(const String& id) const;
   bool pollsWrite(size_t inv, const String& key) const;
 
+  // Dry run for the editor: validates one rule without saving it and
+  // describes every action (encoded registers, current value, change).
+  bool validate(JsonObject rule, JsonObject out, String& err) const;
+  // Item keys the saved rules refer to, plus the energy-flow keys used by
+  // the common names. A candidate profile only needs these items loaded.
+  std::vector<String> referencedKeys() const;
+  // Re-validates every saved rule against another (not active) profile and
+  // reports [{name, ok, error}]. Changes nothing.
+  void checkProfile(Profile& candidate, JsonArray report) const;
+
   std::vector<Rule> rules;
   std::function<void(size_t index, const Rule&)> onRule;
 
@@ -122,5 +143,7 @@ private:
 
 const char* automationPhaseName(RulePhase phase);
 const char* automationModeName(RuleMode mode);
+// "ntp", "inverter" or "none": where windows and time variables get the time.
+const char* automationTimeSource();
 
 extern Automation automation;

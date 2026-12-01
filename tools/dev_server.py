@@ -36,7 +36,7 @@ for it in prof["items"]:
     items.append(o)
 
 STATE = {"ok": True, "uptime_s": 100, "ap_mode": True, "ip": "192.168.4.1",
-         "heap": 170000,
+         "heap": 170000, "time_source": "inverter",
          "inverters": [{"name": "Inverter", "addr": 1, "profile": PROFILE,
                         "online": True, "items": len(items)}]}
 ITEMS = {"ok": True, "profile": PROFILE, "name": "Inverter",
@@ -64,6 +64,8 @@ def eval_node(node, values):
     if isinstance(node, ast.Constant) and isinstance(node.value, (int, float, str, bool)):
         return node.value
     if isinstance(node, ast.Name):
+        if node.id in ("true", "false"):
+            return node.id == "true"
         if node.id not in values:
             raise ValueError(f"unknown variable: {node.id}")
         return values[node.id]
@@ -163,6 +165,30 @@ class H(BaseHTTPRequestHandler):
             for device in DEVICES:
                 if device["id"] == body.get("id"): device["on"] = body.get("on", False)
             return self._json({"ok": True, "done": True, "success": True})
+        if path == "/api/automation/validate":
+            rule = body.get("rule") or {}
+            if not rule.get("expression"):
+                return self._json({"ok": False, "error": "expression is empty"}, 400)
+            by_key = {it["key"]: it for it in ITEMS["items"]}
+            actions = []
+            for branch, key in (("true", "on_true"), ("false", "on_false")):
+                for a in rule.get(key) or []:
+                    if a.get("type") == "write":
+                        item = by_key.get(a.get("key"), {})
+                        actions.append({"branch": branch, "type": "write", "key": a.get("key"),
+                                        "name": item.get("name"), "uom": item.get("uom"),
+                                        "value": a.get("value"),
+                                        "current": item.get("value", item.get("text"))})
+                    else:
+                        actions.append({"branch": branch, "type": "device", "id": a.get("id"),
+                                        "on": a.get("on", False)})
+            return self._json({"ok": True, "mode": rule.get("mode", "event"), "actions": actions})
+        if path == "/api/automation/check-profile":
+            report = [{"name": r.get("name"), "ok": i != 0,
+                       **({} if i else {"error": "grid_max_export_power_number: unknown or read-only write target"})}
+                      for i, r in enumerate(RULES)]
+            return self._json({"ok": True, "done": True, "success": True, "data": {
+                "profile": body.get("profile"), "variant": body.get("variant"), "rules": report}})
         if path == "/api/automation":
             RULES = [{**r, "mode": r.get("mode", "event"),
                       "state": r.get("state", "UNKNOWN"),

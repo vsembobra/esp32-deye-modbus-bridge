@@ -298,6 +298,105 @@ void singleInverterAndConflicts() {
   CHECK(applyRules(tested, "[" + ruleJson("gpio_4", high, low, "state", 0, 0, 0, "") + "]", &warnings));
   CHECK(warnings.empty());
 }
+void commonNamesAndTime() {
+  setup(true, true);
+  auto* soc = engine.inv(0)->profile.find("battery_sensor");
+  soc->valid = true; soc->value = 30; soc->lastRead = 0;
+  Automation tested; rule(tested, "soc < 40 && pv_power - load_power < 100000");
+  tick(tested, 0);
+  CHECK(tested.rules[0].state == -1);  // TRUE && (pv/load without data) is UNKNOWN
+  for (const char* key : {"pv_power_sensor", "load_power_sensor"}) {
+    auto* item = engine.inv(0)->profile.find(key);
+    item->valid = true; item->value = 1000; item->lastRead = 1000;
+  }
+  tick(tested, 1000);
+  CHECK(tested.rules[0].state == 1 && attempts.size() == 1);
+
+  Automation clock; rule(clock, "hour >= 12 && weekday <= 5");
+  tick(clock, 2000); CHECK(clock.rules[0].state == -1);  // no clock at all
+  hostTimeKnown = true; hostLocalTime.tm_hour = 12; hostLocalTime.tm_wday = 0;  // Sunday
+  tick(clock, 3000); CHECK(clock.rules[0].state == 0);
+  hostLocalTime.tm_wday = 2;
+  tick(clock, 4000); CHECK(clock.rules[0].state == 1);
+  CHECK(std::string(automationTimeSource()) == "ntp");
+
+  String error;
+  CHECK(!applyRules(clock, "[" + ruleJson("socc < 40", high, low, "state", 0, 0, 0, "") + "]",
+                    nullptr, &error));
+  CHECK(error.indexOf("socc") >= 0);
+}
+
+void inverterClockFallback() {
+  setup(true, true);
+  auto* clockItem = engine.inv(0)->profile.find(INVERTER_CLOCK_KEY);
+  CHECK(clockItem);
+  clockItem->valid = true; clockItem->text = "2026-12-01 23:59:30"; clockItem->lastRead = 0;
+  Automation tested;
+  rule(tested, "weekday == 3", high, low, 0, 0, 0, ",\"window\":{\"from\":\"00:00\",\"to\":\"01:00\"}");
+  tick(tested, 0);
+  CHECK(std::string(automationTimeSource()) == "inverter");
+  CHECK(tested.rules[0].state == 0 && attempts.size() == 1 && attempts[0].value == 5000);
+  tick(tested, 40000);  // 00:00:10 on Wednesday, 2026-12-02
+  CHECK(tested.rules[0].state == 1 && attempts.size() == 2 && attempts[1].value == 4000);
+  clockItem->valid = false; tick(tested, 41000);
+  CHECK(tested.rules[0].state == -1 && std::string(automationTimeSource()) == "none");
+}
+
+void dryRunDescribesActions() {
+  setup(true, false); Automation tested;
+  JsonDocument doc, out;
+  CHECK(!deserializeJson(doc, ruleJson("gpio_4", high,
+      R"([{"type":"device","id":"relay","on":false}])", "state", 0, 0, 0, "")));
+  String error;
+  CHECK(tested.validate(doc.as<JsonObject>(), out.to<JsonObject>(), error));
+  CHECK(out["mode"] == "state" && out["actions"].size() == 2);
+  CHECK(out["actions"][0]["key"] == "battery_absorption_number");
+  CHECK(out["actions"][0]["raw"][0] == 4000 && out["actions"][0]["current"].isNull());
+  CHECK(out["actions"][1]["type"] == "device" && out["actions"][1]["branch"] == "false");
+  CHECK(tested.rules.empty() && attempts.empty());  // nothing saved or written
+
+  CHECK(!deserializeJson(doc, ruleJson("gpio_4",
+      R"([{"type":"write","key":"grid_peak_shaving_number","value":5005}])", "[]", "state", 0, 0, 0, "")));
+  CHECK(!tested.validate(doc.as<JsonObject>(), out.to<JsonObject>(), error));
+  CHECK(error.indexOf("multiple of 10") >= 0);
+}
+
+void profileCompatibility() {
+  setup(true, true); Automation tested;
+  const char* peak = R"([{"type":"write","key":"grid_peak_shaving_switch","value":true},
+      {"type":"write","key":"grid_peak_shaving_number","value":5000}])";
+  const char* big = R"([{"type":"write","key":"grid_peak_shaving_number","value":30000}])";
+  const char* threePhase = R"([{"type":"write","key":"grid_max_export_power_number","value":3000}])";
+  CHECK(applyRules(tested, "[" + ruleJson("soc < 30", peak, "[]", "state", 0, 0, 0, "") + "," +
+      ruleJson("gpio_4", big, "[]", "state", 0, 0, 0, "") + "," +
+      ruleJson("!gpio_4", threePhase, "[]", "state", 0, 0, 0, "") + "]"));
+  const auto keys = tested.referencedKeys();
+  auto has = [&keys](const char* key) {
+    for (const auto& k : keys) if (k == key) return true;
+    return false;
+  };
+  CHECK(has("battery_sensor") && has("grid_peak_shaving_number") &&
+        has("grid_max_export_power_number") && has(INVERTER_CLOCK_KEY) && !has("gpio_4"));
+
+  Profile single;
+  CHECK(single.load("deye_hybrid", 0, &keys));
+  JsonDocument report;
+  tested.checkProfile(single, report.to<JsonArray>());
+  CHECK(report.size() == 3);
+  CHECK(report[0]["ok"] == true);
+  CHECK(report[1]["ok"] == false && report[1]["error"].as<String>().indexOf("22000") >= 0);
+  CHECK(report[2]["ok"] == false &&
+        report[2]["error"].as<String>().indexOf("grid_max_export_power_number") >= 0);
+  // The active profile is untouched by the check.
+  CHECK(engine.inv(0)->profile.find("grid_max_export_power_number"));
+  tick(tested, 0);
+  CHECK(attempts.size() >= 1);
+
+  Profile lv;
+  CHECK(lv.load("deye_p3", 0, &keys));
+  tested.checkProfile(lv, report.to<JsonArray>());
+  CHECK(report[0]["ok"] == true && report[1]["ok"] == true && report[2]["ok"] == true);
+}
 }  // namespace
 
 ModbusEngine engine;
@@ -340,7 +439,8 @@ int main() {
   holdsReleaseAndCooldown(); unknownKeepsLastState(); windowIsPartOfTheCondition();
   periodicReconcile(); relaysAreKeptToo(); emptyBranchDoesNotLoop(); disableAndEnable();
   staleValuesAreUnknown(); eventModeKeepsItsBaseline(); legacyRulesMigrate();
-  singleInverterAndConflicts();
+  singleInverterAndConflicts(); commonNamesAndTime(); inverterClockFallback();
+  dryRunDescribesActions(); profileCompatibility();
   std::remove("artifacts/host_tests/automation-profile.json");
   std::cout << "Automation keep-state/event mode integration tests passed\n";
 }

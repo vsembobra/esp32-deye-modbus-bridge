@@ -210,6 +210,7 @@ void handleState(AsyncWebServerRequest* req) {
   doc["ip"] = WiFi.getMode() == WIFI_AP ? WiFi.softAPIP().toString()
                                         : WiFi.localIP().toString();
   doc["heap"] = ESP.getFreeHeap();
+  doc["time_source"] = automationTimeSource();
   JsonArray invs = doc["inverters"].to<JsonArray>();
   StateLock lock;
   for (size_t i = 0; i < engine.count(); i++) {
@@ -673,6 +674,54 @@ void handleExpression(AsyncWebServerRequest* req, JsonVariant body) {
   req->send(res);
 }
 
+// Dry run for the rule editor: validation + what each action would do.
+void handleValidateRule(AsyncWebServerRequest* req, JsonVariant body) {
+  JsonObject rule = body["rule"];
+  if (rule.isNull()) {
+    sendError(req, 400, "need {rule:{...}}");
+    return;
+  }
+  JsonDocument doc;
+  JsonObject out = doc.to<JsonObject>();
+  String err;
+  if (!automation.validate(rule, out, err)) {
+    sendError(req, 400, err);
+    return;
+  }
+  doc["ok"] = true;
+  AsyncResponseStream* res = req->beginResponseStream("application/json");
+  serializeJson(doc, *res);
+  req->send(res);
+}
+
+// Which saved rules would stop working with another inverter type. The
+// candidate profile is read from LittleFS on the worker task, limited to the
+// items the rules use, so the active profile stays the only full copy.
+void handleCheckProfile(AsyncWebServerRequest* req, JsonVariant body) {
+  String profile = body["profile"] | "";
+  int variant = body["variant"].is<int>() ? body["variant"].as<int>() : -1;
+  if (!profile.length() || variant < 0 || variant > 1 ||
+      (profile != "deye_p3" && variant != 0) ||
+      !LittleFS.exists(String("/profiles/") + profile + ".json")) {
+    sendError(req, 400, "select an installed profile and its variant");
+    return;
+  }
+  queueJob(req, jobId(body["req"].as<const char*>()), [profile, variant](jobs::Result& result) {
+    const std::vector<String> keys = automation.referencedKeys();
+    Profile candidate;
+    if (!candidate.load(profile.c_str(), (uint8_t)variant, &keys)) {
+      result.error = "failed to load profile " + profile;
+      return;
+    }
+    JsonDocument doc;
+    doc["profile"] = profile;
+    doc["variant"] = variant;
+    automation.checkProfile(candidate, doc["rules"].to<JsonArray>());
+    serializeJson(doc, result.data);
+    result.ok = true;
+  });
+}
+
 void handleGetAutomation(AsyncWebServerRequest* req) {
   JsonDocument doc(&psramAllocator);
   doc["ok"] = true;
@@ -710,6 +759,7 @@ void handlePostAutomation(AsyncWebServerRequest* req, JsonVariant body) {
 bool pollInBackground(size_t idx, const Item& item) {
   InverterRuntime* rt = engine.inv(idx);
   if (!rt) return false;
+  if (item.key == INVERTER_CLOCK_KEY) return true;  // fallback clock without NTP
   const auto& flow = rt->profile.flow;
   const std::vector<String>* flowKeys[] = {
     &flow.pv, &flow.pvParts, &flow.battery, &flow.grid,
@@ -837,6 +887,12 @@ void webapi::begin() {
   jsonPost("/api/device", [](AsyncWebServerRequest* r, JsonVariant v) { handleDeviceToggle(r, v); }, 1024);
   jsonPost("/api/inputs", [](AsyncWebServerRequest* r, JsonVariant v) { handlePostInputs(r, v); }, 8192);
   jsonPost("/api/expression", [](AsyncWebServerRequest* r, JsonVariant v) { handleExpression(r, v); }, 1024);
+  jsonPost("/api/automation/validate", [](AsyncWebServerRequest* r, JsonVariant v) {
+    handleValidateRule(r, v);
+  }, 4096);
+  jsonPost("/api/automation/check-profile", [](AsyncWebServerRequest* r, JsonVariant v) {
+    handleCheckProfile(r, v);
+  }, 256);
   jsonPost("/api/automation", [](AsyncWebServerRequest* r, JsonVariant v) { handlePostAutomation(r, v); }, 16384);
   // browser-side diagnostics: JS errors land in the serial log
   jsonPost("/api/log", [](AsyncWebServerRequest* r, JsonVariant v) {

@@ -452,6 +452,51 @@ try {
         rule.hold_s !== 12 || rule.release_s !== 7 || rule.cooldown_s !== 60 ||
         state.width !== state.scrollWidth)
       throw new Error('expression rule/timing/GPIO/mobile/no-write check failed');
+
+    const evaluate = async (expression) => (await cdp.call('Runtime.evaluate',
+      { expression, returnByValue: true, awaitPromise: true })).result.value;
+    // Settings are searchable as variables once the user types.
+    await evaluate(`(() => {
+      const input = document.querySelector('.expression-input');
+      input.focus(); __set(input, 'battery_capac'); input.setSelectionRange(13, 13);
+      input.dispatchEvent(new KeyboardEvent('keyup', {bubbles: true}));
+    })()`);
+    await sleep(150);
+    const settingSearch = JSON.parse(await evaluate(`JSON.stringify([...document.querySelectorAll('.suggestions code')].map((el) => el.textContent))`));
+    console.log('setting-search', settingSearch);
+    if (!settingSearch.includes('battery_capacity_number')) throw new Error('settings are not searchable');
+    await evaluate(`__set(document.querySelector('.expression-input'), '')`);
+
+    // Edit the saved rule in place.
+    await evaluate(`document.querySelector('.rule-edit').click()`);
+    await sleep(150);
+    const editHeading = await evaluate(`[...document.querySelectorAll('h4')].find((h) => h.textContent.startsWith('Edit rule'))?.textContent`);
+    const editedExpression = await evaluate(`document.querySelector('.expression-input').value`);
+    if (!editHeading || !editedExpression.includes('battery_sensor > 80'))
+      throw new Error('Edit did not load the rule into the editor');
+    await evaluate(`__set(document.querySelector('.rule-name'), 'Peak shaving edited')`);
+    await sleep(100);
+    await evaluate(`[...document.querySelectorAll('button')].find((b) => b.textContent === 'Save changes').click()`);
+    await sleep(500);
+    const edited = JSON.parse(await evaluate(`JSON.stringify({saved: window.__savedRules.at(-1),
+      rows: document.querySelectorAll('.rule-row').length})`));
+    console.log('rule-edit', JSON.stringify(edited.saved));
+    if (edited.rows !== 1 || edited.saved?.rules?.length !== 1 ||
+        edited.saved.rules[0].name !== 'Peak shaving edited' || edited.saved.rules[0].hold_s !== 12 ||
+        'state' in edited.saved.rules[0])
+      throw new Error('editing replaced, duplicated or polluted the rule');
+
+    // Templates fill the editor; Check actions is a dry run without writes.
+    await evaluate(`[...document.querySelectorAll('.template')].find((b) => b.textContent === 'Shed load at low SOC').click()`);
+    await sleep(150);
+    const template = await evaluate(`document.querySelector('.expression-input').value`);
+    if (template !== 'soc < 25') throw new Error(`template did not fill the editor: ${template}`);
+    await evaluate(`document.querySelector('.check-actions').click()`);
+    await sleep(400);
+    const dryRun = await evaluate(`document.querySelector('.dry-run')?.textContent || document.querySelector('.rule-error')?.textContent`);
+    console.log('dry-run', dryRun);
+    if (!dryRun?.includes('would do') || (await evaluate('window.__writes.length')) !== 0)
+      throw new Error('Check actions did not show a dry run');
     const shot = await cdp.call('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
     await writeFile(join(root, 'artifacts', 'ui-automation-mobile.png'), Buffer.from(shot.data, 'base64'));
   }
@@ -528,6 +573,22 @@ try {
     }
   }
 
+  async function ruleCompatibilityCheck() {
+    const evaluate = async (expression) => (await cdp.call('Runtime.evaluate',
+      {expression, returnByValue:true, awaitPromise:true})).result.value;
+    await cdp.call('Page.navigate', {url:`http://127.0.0.1:${port}/?compat#sys`});
+    await sleep(1300);
+    const current = await evaluate(`document.querySelector('.inverter-profile').value`);
+    const other = current === 'deye_hybrid:0' ? 'deye_p3:1' : 'deye_hybrid:0';
+    await evaluate(`(() => { const el = document.querySelector('.inverter-profile');
+      el.value = '${other}'; el.dispatchEvent(new Event('change', {bubbles: true})); })()`);
+    await sleep(600);
+    const text = await evaluate(`document.querySelector('.rule-compat')?.textContent`);
+    console.log('rule-compatibility', text);
+    if (!text?.includes('will stop running') || !text.includes('grid_max_export_power_number'))
+      throw new Error('changing the inverter type did not report incompatible rules');
+  }
+
   async function keepStateStatusCheck() {
     const initial = (await fetch(`http://127.0.0.1:${port}/api/automation`).then(r=>r.json())).rules;
     const waiting = {...initial[0], expression:'gpio_4', mode:'state',
@@ -578,6 +639,7 @@ try {
   await settingsCheck();
   await inverterCheck();
   await automationCheck();
+  await ruleCompatibilityCheck();
   await keepStateStatusCheck();
   await view('desktop', 1200, 900, false);
   }

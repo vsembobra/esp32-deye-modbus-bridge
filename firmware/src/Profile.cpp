@@ -24,7 +24,8 @@ static Platform parsePlatform(const char* p) {
   return Platform::Sensor;
 }
 
-bool Profile::load(const char* profileName, uint8_t modelVariant) {
+bool Profile::load(const char* profileName, uint8_t modelVariant,
+                   const std::vector<String>* onlyKeys) {
   String path = String("/profiles/") + profileName + ".json";
   File f = LittleFS.open(path, "r");
   if (!f) {
@@ -60,9 +61,15 @@ bool Profile::load(const char* profileName, uint8_t modelVariant) {
   variant = modelVariant;
   flow = FlowMap{};
   items.clear();
-  items.reserve(doc["items"].size());
+  if (!onlyKeys) items.reserve(doc["items"].size());
 
   for (JsonObject ji : doc["items"].as<JsonArray>()) {
+    if (onlyKeys) {
+      const char* key = ji["key"] | "";
+      bool wanted = false;
+      for (const auto& candidate : *onlyKeys) if (candidate == key) { wanted = true; break; }
+      if (!wanted) continue;
+    }
     Item it;
     it.key = ji["key"] | "";
     it.name = ji["name"] | it.key;
@@ -150,7 +157,7 @@ bool Profile::load(const char* profileName, uint8_t modelVariant) {
   }
 
   layoutJson.clear();
-  if (doc["layout"].is<JsonArray>()) serializeJson(doc["layout"], layoutJson);
+  if (!onlyKeys && doc["layout"].is<JsonArray>()) serializeJson(doc["layout"], layoutJson);
 
   Serial.printf("[profile] %s variant=%u: %u items loaded\n",
                 name.c_str(), variant, (unsigned)items.size());

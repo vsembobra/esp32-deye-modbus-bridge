@@ -64,7 +64,29 @@ int main() {
   state("mode > 1", v, ValueType::Unknown);
   state("soc > -1", v, ValueType::Bool, true);
   invalid(""); invalid("soc >"); invalid("soc & grid"); invalid("soc = 1");
-  invalid("(soc > 1"); invalid("soc + 1"); invalid("mode == \"Week");
+  invalid("(soc > 1"); invalid("mode == \"Week");
+  // Arithmetic and functions
+  std::map<std::string, Value> p = {
+    {"pv", Value::num(4200)}, {"load", Value::num(1800)}, {"grid", Value::num(-350)},
+    {"none", Value::unknown()}, {"mode", Value::string("Week")},
+  };
+  state("pv - load > 1500", p, ValueType::Bool, true);
+  state("pv-load>2500", p, ValueType::Bool, false);
+  state("pv - load * 2 > 1000", p, ValueType::Bool, false);   // precedence: 4200 - 3600
+  state("(pv - load) * 2 > 1000", p, ValueType::Bool, true);
+  state("pv / 1000 >= 4.2", p, ValueType::Bool, true);
+  state("abs(grid) > 300", p, ValueType::Bool, true);
+  state("-grid == 350", p, ValueType::Bool, true);
+  state("grid < -300", p, ValueType::Bool, true);
+  state("min(pv, load) == 1800 && max(pv, load) == 4200", p, ValueType::Bool, true);
+  state("max(min(pv, 3000), 500) == 3000", p, ValueType::Bool, true);
+  state("pv - none > 0", p, ValueType::Unknown);
+  state("pv / 0 > 1", p, ValueType::Unknown);
+  state("mode + 1 > 0", p, ValueType::Unknown);
+  state("pv - load", p, ValueType::Bool, true);                // non-zero number is TRUE
+  state("+pv > 0", p, ValueType::Bool, true);
+  invalid("soc +"); invalid("foo(1)"); invalid("min(1)"); invalid("abs(1, 2)");
+  invalid("max(1 2)"); invalid("1 ** 2");
   Expression expression;
   String error;
   check(expression.compile("soc > 1 && soc < 100 && grid", error) &&

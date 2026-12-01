@@ -135,6 +135,20 @@ export async function previewExpression(inv, expression) {
   });
 }
 
+// Dry run of one rule: validation plus what its actions would write.
+export async function validateRule(rule) {
+  return req('/api/automation/validate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ rule }),
+  });
+}
+
+// Which saved rules would stop working with another inverter profile.
+export async function checkProfileRules(profile, variant) {
+  return runJob('/api/automation/check-profile', { profile, variant });
+}
+
 export async function toggleDevice(id, on) {
   await runJob('/api/device', { id, on });
 }

@@ -26,6 +26,79 @@ constexpr uint32_t MIN_STALE_MS = 30000;
 const char* OPS[] = {"<", "<=", ">", ">=", "==", "!="};
 const char* SINGLE_INVERTER = "this gateway controls one inverter: \"inv\" must be 0";
 
+// Rules normally resolve names against the active inverter profile. While
+// checkProfile() runs (state lock held), they resolve against a candidate.
+Profile* checkProfileTarget = nullptr;
+
+Profile* activeProfile() {
+  if (checkProfileTarget) return checkProfileTarget;
+  InverterRuntime* rt = engine.inv(0);
+  return rt ? &rt->profile : nullptr;
+}
+
+// Common names that mean the same on every Deye profile.
+struct Alias {
+  const char* name;
+  std::vector<String> FlowMap::*keys;
+};
+const Alias ALIASES[] = {
+  {"soc", &FlowMap::soc},
+  {"pv_power", &FlowMap::pv},
+  {"grid_power", &FlowMap::grid},
+  {"load_power", &FlowMap::load},
+  {"battery_power", &FlowMap::battery},
+  {"generator_power", &FlowMap::generator},
+};
+
+const Alias* findAlias(const String& name) {
+  for (const auto& alias : ALIASES) if (name == alias.name) return &alias;
+  return nullptr;
+}
+
+// ---- clock: NTP, or the inverter's own clock without internet ------------
+
+enum class TimeSource : uint8_t { None, Ntp, Inverter };
+
+// Days since 1970-01-01 for a proleptic Gregorian date (H. Hinnant).
+int64_t daysFromCivil(int64_t y, unsigned m, unsigned d) {
+  y -= m <= 2;
+  const int64_t era = (y >= 0 ? y : y - 399) / 400;
+  const unsigned yoe = (unsigned)(y - era * 400);
+  const unsigned doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;
+  const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return era * 146097 + (int64_t)doe - 719468;
+}
+
+// "2026-12-01 14:05:09" + seconds elapsed since it was read -> hour/minute/wday.
+bool clockFromInverterText(const String& text, uint32_t elapsedS, struct tm& out) {
+  int year, month, day, hour, minute, second;
+  if (sscanf(text.c_str(), "%d-%d-%d %d:%d:%d", &year, &month, &day, &hour, &minute,
+             &second) != 6 ||
+      year < 2020 || month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 ||
+      minute > 59 || second > 59) return false;
+  int64_t total = daysFromCivil(year, month, day) * 86400 + hour * 3600 + minute * 60 +
+                  second + elapsedS;
+  const int64_t days = total / 86400;
+  const int64_t secondOfDay = total % 86400;
+  out = {};
+  out.tm_hour = (int)(secondOfDay / 3600);
+  out.tm_min = (int)(secondOfDay % 3600 / 60);
+  out.tm_sec = (int)(secondOfDay % 60);
+  out.tm_wday = (int)((days + 4) % 7);  // 1970-01-01 was a Thursday
+  return true;
+}
+
+TimeSource currentTime(struct tm& out) {
+  if (getLocalTime(&out, 0)) return TimeSource::Ntp;
+  InverterRuntime* rt = engine.inv(0);
+  Item* clock = rt ? rt->profile.find(INVERTER_CLOCK_KEY) : nullptr;
+  if (!clock || !clock->valid || !clock->text.length()) return TimeSource::None;
+  const uint32_t ageMs = millis() - clock->lastRead;
+  if (ageMs > 6UL * 3600UL * 1000UL) return TimeSource::None;  // too old to trust
+  return clockFromInverterText(clock->text, ageMs / 1000, out) ? TimeSource::Inverter
+                                                               : TimeSource::None;
+}
+
 bool validOp(const String& op) {
   for (const char* candidate : OPS) if (op == candidate) return true;
   return false;
@@ -73,8 +146,8 @@ bool parseAction(JsonObject json, Action& action, String& err) {
     }
     action.key = json["key"] | "";
     serializeJson(json["value"], action.value);
-    InverterRuntime* rt = engine.inv(action.inv);
-    Item* item = rt ? rt->profile.find(action.key) : nullptr;
+    Profile* profile = activeProfile();
+    Item* item = profile ? profile->find(action.key) : nullptr;
     if (!item || !item->writable || json["value"].isNull()) {
       err = "unknown or read-only write target: " + action.key;
       return false;
@@ -120,23 +193,52 @@ bool fresh(const Item& item) {
   return (uint32_t)(millis() - item.lastRead) <= limit;
 }
 
-bool resolveValue(size_t inv, const String& name, Value& out) {
-  if (GpioInput* input = inputs.find(name)) {
-    out = input->known ? Value::boolean(input->state) : Value::unknown();
-    return true;
-  }
-  InverterRuntime* rt = engine.inv(inv);
-  Item* item = rt ? rt->profile.find(name) : nullptr;
+bool itemValue(Profile& profile, const String& key, Value& out) {
+  Item* item = profile.find(key);
   if (!item) return false;
-  if (!rt->online || !item->valid || !fresh(*item)) out = Value::unknown();
+  InverterRuntime* rt = engine.inv(0);
+  const bool live = !checkProfileTarget && rt && rt->online;
+  if (!live || !item->valid || !fresh(*item)) out = Value::unknown();
   else if (item->text.length()) out = Value::string(item->text);
   else out = Value::num(item->value);
   return true;
 }
 
+bool resolveValue(size_t, const String& name, Value& out) {
+  if (GpioInput* input = inputs.find(name)) {
+    out = input->known ? Value::boolean(input->state) : Value::unknown();
+    return true;
+  }
+  if (name == "hour" || name == "minute" || name == "weekday") {
+    struct tm time;
+    if (currentTime(time) == TimeSource::None) out = Value::unknown();
+    else if (name == "hour") out = Value::num(time.tm_hour);
+    else if (name == "minute") out = Value::num(time.tm_min);
+    else out = Value::num(time.tm_wday ? time.tm_wday : 7);
+    return true;
+  }
+  Profile* profile = activeProfile();
+  if (!profile) return false;
+  if (const Alias* alias = findAlias(name)) {
+    const auto& keys = profile->flow.*(alias->keys);
+    if (keys.empty()) return false;  // this profile has no such reading
+    double sum = 0;
+    bool known = true;
+    for (const auto& key : keys) {
+      Value part;
+      if (!itemValue(*profile, key, part)) return false;
+      if (part.type != ValueType::Number) known = false;
+      else sum += part.number;
+    }
+    out = known ? Value::num(sum) : Value::unknown();
+    return true;
+  }
+  return itemValue(*profile, name, out);
+}
+
 bool compileExpression(size_t inv, const String& source, Expression& expression, String& err) {
   if (!expression.compile(source, err)) return false;
-  if (!engine.inv(inv)) {
+  if (!activeProfile()) {
     err = "no inverter configured";
     return false;
   }
@@ -200,7 +302,7 @@ bool parseClock(const String& text, int& minutes) {
 int windowState(const Rule& rule) {
   if (!rule.from.length() || !rule.to.length()) return 1;
   struct tm time;
-  if (!getLocalTime(&time, 0)) return -1;
+  if (currentTime(time) == TimeSource::None) return -1;
   int from, to;
   if (!parseClock(rule.from, from) || !parseClock(rule.to, to)) return -1;
   int now = time.tm_hour * 60 + time.tm_min;
@@ -368,8 +470,8 @@ bool parseRule(JsonObject json, Rule& rule, String& err) {
         err = SINGLE_INVERTER;
         return false;
       }
-      InverterRuntime* rt = engine.inv(condition.inv);
-      if (!rt || !rt->profile.find(condition.key)) {
+      Profile* profile = activeProfile();
+      if (!profile || !profile->find(condition.key)) {
         err = "unknown condition key in rule: " + rule.name;
         return false;
       }
@@ -425,6 +527,15 @@ void findConflicts(const std::vector<Rule>& rules, std::vector<String>& warnings
 }  // namespace
 
 const char* automationPhaseName(RulePhase phase) { return phaseName(phase); }
+const char* automationTimeSource() {
+  StateLock lock;
+  struct tm time;
+  switch (currentTime(time)) {
+    case TimeSource::Ntp: return "ntp";
+    case TimeSource::Inverter: return "inverter";
+    default: return "none";
+  }
+}
 const char* automationModeName(RuleMode mode) {
   return mode == RuleMode::State ? "state" : "event";
 }
@@ -687,4 +798,108 @@ void Automation::tick() {
       current.lastNotify = now;
     }
   }
+}
+
+bool Automation::validate(JsonObject json, JsonObject out, String& err) const {
+  StateLock lock;
+  Rule rule;
+  if (!parseRule(json, rule, err)) return false;
+  out["mode"] = automationModeName(rule.mode);
+  JsonArray list = out["actions"].to<JsonArray>();
+  auto describe = [&](const char* branch, const Action& action) {
+    JsonObject o = list.add<JsonObject>();
+    o["branch"] = branch;
+    if (!action.write) {
+      o["type"] = "device";
+      o["id"] = action.deviceId;
+      o["on"] = action.deviceOn;
+      const Device* device = devices.find(action.deviceId);
+      if (device && device->stateKnown) {
+        o["current"] = device->on;
+        o["changes"] = device->on != action.deviceOn;
+      }
+      return;
+    }
+    o["type"] = "write";
+    o["key"] = action.key;
+    JsonDocument value;
+    deserializeJson(value, action.value);
+    o["value"] = value.as<JsonVariant>();
+    Profile* profile = activeProfile();
+    Item* item = profile ? profile->find(action.key) : nullptr;
+    if (!item) return;
+    o["name"] = item->name;
+    if (item->uom.length()) o["uom"] = item->uom;
+    std::vector<uint16_t> words;
+    String ignored;
+    if (codec::encode(*item, value.as<JsonVariant>(), words, ignored)) {
+      JsonArray raw = o["raw"].to<JsonArray>();
+      for (uint16_t word : words) raw.add(word);
+      o["register"] = item->regs[0];
+    }
+    InverterRuntime* rt = engine.inv(0);
+    if (rt && rt->online && item->valid && fresh(*item)) {
+      if (item->text.length()) o["current"] = item->text;
+      else o["current"] = item->value;
+    }
+  };
+  if (!rule.expressionRule) describe("true", rule.then);
+  for (const auto& action : rule.onTrue) describe("true", action);
+  for (const auto& action : rule.onFalse) describe("false", action);
+  return true;
+}
+
+std::vector<String> Automation::referencedKeys() const {
+  StateLock lock;
+  std::vector<String> keys;
+  auto add = [&keys](const String& key) {
+    if (!key.length()) return;
+    for (const auto& existing : keys) if (existing == key) return;
+    keys.push_back(key);
+  };
+  if (Profile* profile = activeProfile()) {
+    for (const auto& alias : ALIASES)
+      for (const auto& key : profile->flow.*(alias.keys)) add(key);
+  }
+  add(INVERTER_CLOCK_KEY);
+  JsonDocument doc;
+  toJson(doc.to<JsonArray>(), false);
+  for (JsonObject rule : doc.as<JsonArray>()) {
+    if (rule["expression"].is<const char*>()) {
+      Expression expression;
+      String ignored;
+      if (expression.compile(rule["expression"].as<const char*>(), ignored)) {
+        for (const auto& variable : expression.variables()) {
+          const bool builtIn = inputs.find(variable) || findAlias(variable) ||
+              variable == "hour" || variable == "minute" || variable == "weekday";
+          if (!builtIn) add(variable);
+        }
+      }
+    }
+    for (const char* branch : {"on_true", "on_false"})
+      for (JsonObject action : rule[branch].as<JsonArray>()) add(action["key"] | "");
+    add(rule["then"]["key"] | "");
+    JsonObject when = rule["when"];
+    for (const char* group : {"all", "any"})
+      for (JsonObject condition : when[group].as<JsonArray>()) add(condition["key"] | "");
+    add(when["key"] | "");
+  }
+  return keys;
+}
+
+void Automation::checkProfile(Profile& candidate, JsonArray report) const {
+  StateLock lock;
+  JsonDocument doc;
+  toJson(doc.to<JsonArray>(), false);
+  checkProfileTarget = &candidate;
+  for (JsonObject json : doc.as<JsonArray>()) {
+    Rule parsed;
+    String err;
+    JsonObject entry = report.add<JsonObject>();
+    entry["name"] = json["name"] | "rule";
+    const bool ok = parseRule(json, parsed, err);
+    entry["ok"] = ok;
+    if (!ok) entry["error"] = err;
+  }
+  checkProfileTarget = nullptr;
 }
