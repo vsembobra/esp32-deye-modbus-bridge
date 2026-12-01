@@ -2,8 +2,10 @@
 // Saving reboots the gateway because bus and network settings apply at boot.
 import { useEffect, useRef, useState } from 'preact/hooks';
 import {
-  config, profiles, status, rules, saveConfig, scanWifi, recommendProfile, checkProfileRules, toast,
+  config, profiles, status, rules, session, saveConfig, scanWifi, recommendProfile, checkProfileRules,
+  logout, toast, uploadFirmware, waitForGateway, selectPreviousFirmware,
 } from '../store.js';
+import { PasswordForm } from '../Login.jsx';
 
 // Before switching the inverter type, show which automation rules would stop
 // running with the new profile (missing parameter, value out of range...).
@@ -41,6 +43,80 @@ function profileLabel(profile, variant) {
   if (profile === 'deye_p3') return variant === 1 ? 'Deye — 3-phase HV' : 'Deye — 3-phase LV';
   if (profile === 'deye_hybrid') return 'Deye — single-phase';
   return profile;
+}
+
+// Firmware update over the network: the image goes to the inactive slot and
+// is checked before the gateway reboots into it; a failing image rolls back.
+function FirmwareCard() {
+  const fw = status.value?.firmware;
+  const [file, setFile] = useState(null);
+  const [progress, setProgress] = useState(null);
+  const [phase, setPhase] = useState('');
+
+  async function finish(message) {
+    setPhase('Rebooting… the page reloads when the gateway is back.');
+    const back = await waitForGateway();
+    if (back) location.reload();
+    else setPhase('The gateway did not come back within 2 minutes. Check it locally.');
+    if (back) toast(message);
+  }
+
+  async function upload() {
+    if (!file) return;
+    if (!/\.bin$/i.test(file.name)) return toast('Choose the firmware .bin file', false);
+    setProgress(0);
+    setPhase('Uploading… keep this page open and the gateway powered.');
+    try {
+      await uploadFirmware(file, setProgress);
+      setProgress(1);
+      await finish('Firmware updated');
+    } catch (e) {
+      setProgress(null);
+      setPhase('');
+      toast(e.message, false);
+    }
+  }
+
+  async function previous() {
+    if (!confirm('Reboot into the previous firmware?')) return;
+    try {
+      await selectPreviousFirmware();
+      await finish('Previous firmware started');
+    } catch (e) { toast(e.message, false); }
+  }
+
+  if (!fw) return null;
+  const busy = progress !== null;
+  return (
+    <div class="card firmware">
+      <h3>Firmware</h3>
+      <div class="hint">
+        Version <strong>{fw.version}</strong> · built {fw.built} · slot {fw.slot}
+        {fw.pending_verification ? ' · new, confirmed after 60 s of normal work' : ''}
+      </div>
+      {fw.rolled_back && (
+        <div class="banner">The last installed firmware failed to start and the gateway
+          returned to this version automatically.</div>
+      )}
+      <div class="firmware-upload">
+        <input type="file" accept=".bin,application/octet-stream" disabled={busy}
+          onChange={(e) => setFile(e.target.files?.[0] || null)} />
+        <button class="primary" disabled={!file || busy} onClick={upload}>Update firmware</button>
+      </div>
+      {busy && <progress class="firmware-progress" max="1" value={progress} />}
+      {phase && <div class="hint">{phase}</div>}
+      <div class="hint">
+        Use <code>firmware.bin</code> of the ESP32-S3 Full build (<code>python flash.py --chip esp32s3
+        --firmware full --build-only</code>) or update from a computer with
+        <code>python flash.py --firmware full --ota {status.value?.ip || 'IP'}</code>.
+        Settings and rules are kept. If the new firmware crashes during its first minute,
+        the gateway goes back to the current version by itself.
+      </div>
+      {fw.previous_available && !busy && (
+        <button class="firmware-previous" onClick={previous}>Start the previous firmware</button>
+      )}
+    </div>
+  );
 }
 
 export function System() {
@@ -248,6 +324,16 @@ export function System() {
         are applied at boot).
       </div>
       <button class="primary" onClick={save}>Save and reboot</button>
+
+      <FirmwareCard />
+
+      <div class="card account">
+        <h3>Account</h3>
+        <div class="hint">Logged in as <strong>{session.value?.user}</strong>. Changing the
+          password logs out every other browser. Hold BOOT for 10 s to restore admin/admin.</div>
+        <PasswordForm />
+        <button class="logout" onClick={logout}>Log out</button>
+      </div>
 
       {status.value && (
         <div class="hint" style={{ marginTop: 12 }}>

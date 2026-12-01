@@ -9,7 +9,8 @@ import sys
 import tempfile
 
 from tools.flash_config import BAUD_RATES, LitePins, TARGETS, lite_config, parse_pin, validate_target
-from tools.flash_device import SerialDevice, flash_device, flash_plan, parse_partitions, validate_full_memory
+from tools.flash_device import (SerialDevice, flash_device, flash_plan, is_legacy_full, migrate_plan,
+                                parse_partitions, validate_full_memory)
 
 ROOT = Path(__file__).resolve().parents[1]
 ARTIFACTS = ROOT / "artifacts/flasher"
@@ -76,6 +77,50 @@ def build(flavor, pins, baud, mode):
     return workspace / "build/esp32-s3-gateway"
 
 
+def build_fs(output: Path, data_dir: Path):
+    """LittleFS image from data_dir into the same build directory as the app."""
+    env = os.environ.copy()
+    env["PLATFORMIO_DISABLE_UPGRADE_CHECK"] = "true"
+    env["PLATFORMIO_BUILD_DIR"] = str(output.parent)
+    env["PLATFORMIO_DATA_DIR"] = str(data_dir)
+    run([sys.executable, "-m", "platformio", "run", "-d", ROOT / "firmware", "-t", "buildfs"], env)
+
+
+def prepare_migration(device, output: Path, current, expected):
+    """Old single-app layout -> OTA layout, keeping settings and rules."""
+    from tools.fs_migrate import prepare_data_dir, read_user_files
+    old_fs = next(p for p in current if p.label == "spiffs")
+    print("\nНа плате старая разметка без второго слота прошивки. Для обновлений по сети")
+    print("разметка будет заменена; настройки, правила, реле и вход переносятся.")
+    files, _ = read_user_files(device, old_fs.offset, old_fs.size)
+    if not files:
+        print("Пользовательских файлов не найдено: шлюз начнёт с настроек по умолчанию.")
+    else:
+        print("Переносятся: " + ", ".join(sorted(files)))
+    backup = output.parent.parent / "settings-backup"
+    backup.mkdir(parents=True, exist_ok=True)
+    for name, content in files.items():
+        (backup / name).write_bytes(content)
+    print(f"Копия настроек на компьютере: {backup}")
+    build_fs(output, prepare_data_dir(ROOT / "firmware/data", output.parent.parent / "fs-data", files))
+    return migrate_plan(output, expected)
+
+
+def ota_update(args):
+    import getpass
+    from tools.ota_upload import update
+    output = build("full", LitePins(), 9600, "update")
+    password = os.environ.get("DG_PASSWORD") or getpass.getpass(f"Пароль {args.user} для {args.ota}: ")
+    status = update(args.ota, output / "firmware.bin", args.user, password)
+    print(f"\nГотово: версия {status.get('version')}, слот {status.get('slot')}.")
+    if status.get("rolled_back"):
+        print("Внимание: новая прошивка не запустилась, шлюз вернулся к прежней версии.")
+    elif status.get("pending_verification"):
+        print("Шлюз подтвердит новую прошивку после 60 секунд нормальной работы;")
+        print("если она упадёт раньше, он сам вернётся к предыдущей версии.")
+    return 0
+
+
 def parser():
     p = argparse.ArgumentParser(description="Сборка и прошивка ESP32-C3 Lite / ESP32-S3 Full")
     p.add_argument("--chip", choices=TARGETS)
@@ -92,6 +137,8 @@ def parser():
     actions.add_argument("--dry-run", action="store_true", help="Показать выбор и конфигурацию без сборки и USB")
     p.add_argument("--yes", action="store_true", help="Подтвердить показанный план записи без вопроса")
     p.add_argument("--external-psram-8mb", action="store_true", help="Подтвердить внешнюю octal PSRAM 8 МБ на S3, если она не определяется ROM")
+    p.add_argument("--ota", metavar="HOST", help="Обновить Full по сети: IP или имя шлюза (пароль спросит или возьмёт из DG_PASSWORD)")
+    p.add_argument("--user", default="admin", help="Пользователь веб-интерфейса для --ota (по умолчанию admin)")
     return p
 
 
@@ -99,6 +146,12 @@ def main(argv=None):
     args = parser().parse_args(argv)
     interactive = sys.stdin.isatty()
     try:
+        if args.ota:
+            if args.chip not in (None, "esp32s3") or args.firmware not in (None, "full"):
+                raise ValueError("Обновление по сети есть только у ESP32-S3 Full.")
+            if args.build_only or args.dry_run or args.mode == "install" or args.port:
+                raise ValueError("--ota несовместим с --build-only/--dry-run/--mode install/--port.")
+            return ota_update(args)
         chip = args.chip
         if not chip:
             if not interactive:
@@ -173,7 +226,11 @@ def main(argv=None):
                     external = input("ROM не видит встроенную PSRAM. На модуле точно есть внешняя octal PSRAM 8 МБ (N8R8/N16R8)? [y/N]: ").strip().lower() in ("y", "yes", "да")
                 validate_full_memory(device.psram_code, external)
             current = device.partitions() if mode == "update" else ()
-            images = flash_plan(flavor, mode, output, expected, current)
+            if flavor == "full" and mode == "update" and current != expected and is_legacy_full(current):
+                images = prepare_migration(device, output, current, expected)
+                mode = "migrate"
+            else:
+                images = flash_plan(flavor, mode, output, expected, current)
             print(f"\nПлата: {device.chip}, flash {device.capacity // 1048576} МБ; порт: {port}")
             for image in images:
                 print(f"  {image.offset:#010x}  {image.path.name}  ({image.path.stat().st_size} байт)")
@@ -191,6 +248,7 @@ def main(argv=None):
             print("В ha-solarman: IP платы, порт 502, транспорт Modbus TCP, адрес инвертора в Slave ID.")
         return 0
     except (ValueError, OSError, EOFError, ImportError, RuntimeError, subprocess.CalledProcessError) as error:
+        # OtaError is a RuntimeError subclass and is reported the same way.
         print(f"Ошибка: {error}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

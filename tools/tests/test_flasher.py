@@ -13,7 +13,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from tools.flash_config import LitePins, validate_target, lite_config, validate_pins
-from tools.flash_device import Partition, Image, SerialDevice, flash_plan, parse_partitions, flash_device
+from tools.flash_device import (LEGACY_FULL, Partition, Image, SerialDevice, flash_plan, parse_partitions,
+                                flash_device, is_legacy_full, migrate_plan)
 
 
 def table_bytes(entries):
@@ -74,8 +75,10 @@ class ConfigTests(unittest.TestCase):
 
 FULL = (Partition("nvs", 1, 2, 0x9000, 0x6000),
         Partition("phy_init", 1, 1, 0xF000, 0x1000),
-        Partition("factory", 0, 0, 0x10000, 0x280000),
-        Partition("spiffs", 1, 0x82, 0x290000, 0x570000))
+        Partition("app0", 0, 0x10, 0x10000, 0x280000),
+        Partition("otadata", 1, 0, 0x290000, 0x2000),
+        Partition("app1", 0, 0x11, 0x2A0000, 0x280000),
+        Partition("spiffs", 1, 0x82, 0x520000, 0x2E0000))
 LITE = (Partition("nvs", 1, 2, 0x9000, 0x5000),
         Partition("otadata", 1, 0, 0xE000, 0x2000),
         Partition("app0", 0, 0x10, 0x10000, 0x1C0000),
@@ -106,9 +109,31 @@ class PlanningTests(unittest.TestCase):
             with self.subTest(data=invalid[-32:].hex()), self.assertRaises(ValueError):
                 parse_partitions(invalid)
 
-    def test_full_update_writes_only_application(self):
+    def test_full_update_writes_application_and_resets_ota_selection(self):
         plan = flash_plan("full", "update", self.root, FULL, FULL)
-        self.assertEqual([(i.offset, i.path.name) for i in plan], [(0x10000, "firmware.bin")])
+        self.assertEqual([i.offset for i in plan], [0x10000, 0x290000])
+        self.assertEqual(plan[0].path.name, "firmware.bin")
+        self.assertEqual(plan[1].path.read_bytes(), b"\xff" * 0x2000)
+
+    def test_repository_partition_table_matches_the_planned_layout(self):
+        import csv
+        rows = [r for r in csv.reader((ROOT / "firmware/partitions.csv").read_text().splitlines())
+                if r and not r[0].startswith("#")]
+        offsets = [(r[0].strip(), int(r[3], 16), int(r[4], 16)) for r in rows]
+        self.assertEqual(offsets, [(p.label, p.offset, p.size) for p in FULL])
+        self.assertEqual(sum(size for _, _, size in offsets[-1:]) + offsets[-1][1], 8 * 1024 * 1024)
+
+    def test_legacy_layout_is_recognized_and_migrated_without_bootloader(self):
+        for name in ("partitions.bin", "littlefs.bin"):
+            (self.root / name).write_bytes(b"image")
+        self.assertTrue(is_legacy_full(LEGACY_FULL))
+        self.assertFalse(is_legacy_full(FULL))
+        plan = migrate_plan(self.root, FULL)
+        self.assertEqual([i.offset for i in plan], [0x8000, 0x10000, 0x290000, 0x520000])
+        self.assertEqual(plan[2].path.read_bytes(), b"\xff" * 0x2000)
+        # The normal update refuses the legacy layout instead of guessing.
+        with self.assertRaises(ValueError):
+            flash_plan("full", "update", self.root, FULL, LEGACY_FULL)
 
     def test_lite_update_resets_ota_selection_and_preserves_preferences(self):
         factory = bytearray(b"\xff" * (0x10000 + 200))
@@ -128,7 +153,7 @@ class PlanningTests(unittest.TestCase):
         for name in ("bootloader.bin", "partitions.bin", "littlefs.bin"):
             (self.root / name).write_bytes(b"image")
         plan = flash_plan("full", "install", self.root, FULL, ())
-        self.assertEqual([i.offset for i in plan], [0, 0x8000, 0x10000, 0x290000])
+        self.assertEqual([i.offset for i in plan], [0, 0x8000, 0x10000, 0x290000, 0x520000])
 
     def test_lite_install_uses_factory_image(self):
         (self.root / "firmware.factory.bin").write_bytes(b"image")
@@ -166,11 +191,25 @@ class PlanningTests(unittest.TestCase):
             capacity = 8 * 1024 * 1024
             written = False
             def digest(self, offset, size):
-                return "changed" if self.written and offset == 0x290000 else "original"
+                return "changed" if self.written and offset == 0x520000 else "original"
             def write(self, images):
                 self.written = True
         with self.assertRaisesRegex(RuntimeError, "spiffs"):
             flash_device(Device(), "esp32s3", [Image(0x10000, self.app)], FULL, "update")
+
+    def test_migration_keeps_nvs_and_never_writes_the_bootloader(self):
+        class Device:
+            chip = "esp32s3"
+            capacity = 8 * 1024 * 1024
+            written = False
+            def digest(self, offset, size):
+                return "changed" if self.written and offset == 0x9000 else "original"
+            def write(self, images):
+                self.written = True
+        with self.assertRaises(ValueError):
+            flash_device(Device(), "esp32s3", [Image(0, self.app)], FULL, "migrate")
+        with self.assertRaisesRegex(RuntimeError, "nvs"):
+            flash_device(Device(), "esp32s3", [Image(0x10000, self.app)], FULL, "migrate")
 
     def test_lite_update_preserves_active_app1_until_app0_is_verified(self):
         selector = self.root / "selector.bin"

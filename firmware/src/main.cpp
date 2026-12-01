@@ -18,12 +18,14 @@
 #include <esp_system.h>
 #include <esp_task_wdt.h>
 
+#include "Auth.h"
 #include "Automation.h"
 #include "Devices.h"
 #include "GpioInputs.h"
 #include "Jobs.h"
 #include "ModbusEngine.h"
 #include "ModbusTcpServer.h"
+#include "Ota.h"
 #include "Settings.h"
 #include "StateLock.h"
 #include "WebApi.h"
@@ -44,6 +46,9 @@ constexpr uint32_t STA_RETRY_MS = 30000;
 // Close the setup AP once the router link has been stable for this long
 // and nobody is connected to the AP.
 constexpr uint32_t AP_CLOSE_AFTER_MS = 60000;
+// Holding BOOT (GPIO0) this long while running restores the admin/admin login.
+constexpr int RESET_BUTTON_PIN = 0;
+constexpr uint32_t RESET_HOLD_MS = 10000;
 
 DNSServer dnsServer;
 bool staConfigured = false;
@@ -131,6 +136,25 @@ void wifiTick() {
   wasConnected = connected;
 }
 
+void resetButtonTick() {
+  static uint32_t pressedSince = 0;
+  static bool done = false;
+  if (digitalRead(RESET_BUTTON_PIN) == HIGH) {
+    pressedSince = 0;
+    done = false;
+    return;
+  }
+  const uint32_t now = millis();
+  if (!pressedSince) {
+    pressedSince = now ? now : 1;
+    Serial.println("[auth] BOOT held: keep it pressed 10 s to reset the login");
+  }
+  if (!done && now - pressedSince >= RESET_HOLD_MS) {
+    done = true;
+    auth::resetToDefaults();
+  }
+}
+
 void modbusTask(void*) {
   esp_task_wdt_add(nullptr);
   for (;;) {
@@ -160,6 +184,7 @@ void setup() {
   Serial.begin(115200);
   Serial.println("\n=== Deye Gateway (ESP32-S3) ===");
   Serial.printf("[sys] reset reason: %s\n", resetReasonName(esp_reset_reason()));
+  ota::begin();
   Serial.printf("[sys] psram=%u bytes, heap=%u bytes\n",
                 (unsigned)ESP.getPsramSize(), (unsigned)ESP.getFreeHeap());
   // Reconfigures the already running task watchdog (also used by async_tcp).
@@ -170,6 +195,8 @@ void setup() {
   }
 
   settings.load();
+  auth::begin();
+  pinMode(RESET_BUTTON_PIN, INPUT_PULLUP);
   Serial.printf("[cfg] rs485 tx=%d rx=%d de=%d baud=%u, %u inverter(s)\n",
                 settings.rs485.tx, settings.rs485.rx, settings.rs485.de,
                 settings.rs485.baud, (unsigned)settings.inverters.size());
@@ -196,6 +223,8 @@ void setup() {
 
 void loop() {
   wifiTick();
+  resetButtonTick();
+  ota::tick();          // confirm a freshly installed firmware after 60 s
   if (apActive) dnsServer.processNextRequest();
   {
     StateLock lock;

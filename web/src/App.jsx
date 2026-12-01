@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'preact/hooks';
 import {
-  status, currentInv, wsConnected, toasts, toast,
+  status, currentInv, wsConnected, toasts, toast, session, loadSession,
   loadState, loadProfiles, loadConfig, loadItems, loadDevices, loadInputs, loadRules, connectWs,
 } from './store.js';
+import { Login, PasswordForm } from './Login.jsx';
 import { Dashboard } from './tabs/Dashboard.jsx';
 import { Inverter } from './tabs/Inverter.jsx';
 import { InverterSettings } from './tabs/InverterSettings.jsx';
@@ -20,12 +21,22 @@ const TABS = [
 export function App() {
   const [tab, setTab] = useState(location.hash.slice(1) || 'dash');
 
+  const ready = Boolean(session.value?.logged_in && !session.value?.must_change);
+
   useEffect(() => {
+    loadSession().catch((e) => {
+      session.value = { logged_in: false };
+      toast(`Gateway unreachable: ${e.message}`, false);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!ready) return;
     connectWs();
     loadProfiles();
     loadConfig();
     refresh(status.value ? currentInv.value : 0);
-  }, []);
+  }, [ready]);
 
   useEffect(() => {
     const onHash = () => setTab(location.hash.slice(1) || 'dash');
@@ -49,6 +60,27 @@ export function App() {
 
   const Active = (TABS.find((t) => t.id === tab) || TABS[0]).C;
   const invs = status.value?.inverters || [];
+  const toastList = (
+    <div class="toasts">
+      {toasts.value.map((t) => (
+        <div key={t.id} class={`toast ${t.ok ? 'ok' : 'err'}`}>{t.text}</div>
+      ))}
+    </div>
+  );
+
+  if (!ready) {
+    return (
+      <div class="app">
+        <header><h1>Deye Gateway</h1></header>
+        <main>
+          {!session.value ? <div class="card">Loading…</div>
+            : !session.value.logged_in ? <Login />
+              : <PasswordForm forced />}
+        </main>
+        {toastList}
+      </div>
+    );
+  }
 
   return (
     <div class="app">
@@ -79,11 +111,7 @@ export function App() {
       <main>
         <Active />
       </main>
-      <div class="toasts">
-        {toasts.value.map((t) => (
-          <div key={t.id} class={`toast ${t.ok ? 'ok' : 'err'}`}>{t.text}</div>
-        ))}
-      </div>
+      {toastList}
     </div>
   );
 }

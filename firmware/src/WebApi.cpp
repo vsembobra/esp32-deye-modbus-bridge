@@ -8,12 +8,14 @@
 #include <WiFi.h>
 #include <memory>
 
+#include "Auth.h"
 #include "Automation.h"
 #include "Devices.h"
 #include "GpioInputs.h"
 #include "GpioPins.h"
 #include "Jobs.h"
 #include "ModbusEngine.h"
+#include "Ota.h"
 #include "Settings.h"
 #include "StateLock.h"
 
@@ -211,6 +213,7 @@ void handleState(AsyncWebServerRequest* req) {
                                         : WiFi.localIP().toString();
   doc["heap"] = ESP.getFreeHeap();
   doc["time_source"] = automationTimeSource();
+  ota::status(doc["firmware"].to<JsonObject>());
   JsonArray invs = doc["inverters"].to<JsonArray>();
   StateLock lock;
   for (size_t i = 0; i < engine.count(); i++) {
@@ -753,6 +756,147 @@ void handlePostAutomation(AsyncWebServerRequest* req, JsonVariant body) {
 }
 
 // ---------------------------------------------------------------------------
+// login
+// ---------------------------------------------------------------------------
+
+String sessionToken(AsyncWebServerRequest* req) {
+  return req->hasHeader("Cookie") ? auth::cookieValue(req->header("Cookie"), auth::COOKIE) : "";
+}
+
+String sessionCookie(const String& token) {
+  // HttpOnly: scripts cannot read it. SameSite=Strict: other sites cannot
+  // make the browser send it (CSRF). No Secure flag: the UI is plain HTTP.
+  return String(auth::COOKIE) + "=" + token +
+         (token.length() ? "; Max-Age=31536000" : "; Max-Age=0") +
+         "; Path=/; HttpOnly; SameSite=Strict";
+}
+
+void sendSession(AsyncWebServerRequest* req, auth::Status status, const String& cookieToken,
+                 bool setCookie) {
+  JsonDocument doc;
+  doc["ok"] = true;
+  doc["logged_in"] = status != auth::Status::None;
+  doc["must_change"] = status == auth::Status::MustChange;
+  if (status != auth::Status::None) doc["user"] = auth::user();
+  AsyncResponseStream* res = req->beginResponseStream("application/json");
+  res->addHeader("Cache-Control", "no-store");
+  if (setCookie) res->addHeader("Set-Cookie", sessionCookie(cookieToken));
+  serializeJson(doc, *res);
+  req->send(res);
+}
+
+void handleSession(AsyncWebServerRequest* req) {
+  sendSession(req, auth::check(sessionToken(req)), "", false);
+}
+
+void handleLogin(AsyncWebServerRequest* req, JsonVariant body) {
+  String token, err;
+  if (!auth::login(body["user"] | "", body["password"] | "", token, err)) {
+    sendError(req, 401, err);
+    return;
+  }
+  sendSession(req, auth::check(token), token, true);
+}
+
+void handleLogout(AsyncWebServerRequest* req) {
+  auth::logout(sessionToken(req));
+  sendSession(req, auth::Status::None, "", true);
+}
+
+void handlePassword(AsyncWebServerRequest* req, JsonVariant body) {
+  String token, err;
+  if (!auth::change(sessionToken(req), body["current"] | "", body["user"] | "",
+                    body["password"] | "", token, err)) {
+    sendError(req, 400, err);
+    return;
+  }
+  sendSession(req, auth::Status::Valid, token, true);
+}
+
+// ---------------------------------------------------------------------------
+// firmware update (OTA)
+// ---------------------------------------------------------------------------
+
+// One upload at a time. The upload callback runs while the body arrives,
+// before the login middleware, so it checks the session itself.
+AsyncWebServerRequest* firmwareOwner = nullptr;
+String firmwareError;
+bool firmwareReady = false;
+
+void onFirmwareUpload(AsyncWebServerRequest* req, const String&, size_t index,
+                      uint8_t* data, size_t len, bool final) {
+  if (index == 0) {
+    if (firmwareOwner && firmwareOwner != req) return;  // another upload owns it
+    firmwareOwner = req;
+    firmwareError = "";
+    firmwareReady = false;
+    if (auth::check(sessionToken(req)) != auth::Status::Valid) {
+      firmwareError = "login_required";
+      return;
+    }
+    if (!ota::uploadBegin(0, firmwareError)) return;
+    req->onDisconnect([req]() {
+      if (firmwareOwner != req) return;
+      if (ota::uploading()) {
+        ota::uploadAbort();
+        Serial.println("[ota] upload aborted: connection closed");
+      }
+      firmwareOwner = nullptr;
+    });
+  }
+  if (firmwareOwner != req || firmwareError.length()) return;
+  if (len && !ota::uploadWrite(data, len, firmwareError)) return;
+  if (final) firmwareReady = ota::uploadEnd(firmwareError);
+}
+
+void handleFirmwareDone(AsyncWebServerRequest* req) {
+  if (firmwareOwner != req) {
+    sendError(req, 409, ota::uploading() ? "another firmware upload is in progress"
+                                         : "no firmware file received");
+    return;
+  }
+  firmwareOwner = nullptr;
+  if (!firmwareReady) {
+    if (ota::uploading()) ota::uploadAbort();
+    sendError(req, firmwareError == "login_required" ? 401 : 400,
+              firmwareError.length() ? firmwareError : "upload incomplete");
+    return;
+  }
+  JsonDocument doc;
+  doc["ok"] = true;
+  doc["rebooting"] = true;
+  AsyncResponseStream* res = req->beginResponseStream("application/json");
+  serializeJson(doc, *res);
+  req->send(res);
+  restartAt = millis() + 1500;  // let the response reach the browser first
+  if (!restartAt) restartAt = 1;
+}
+
+void handleFirmwarePrevious(AsyncWebServerRequest* req) {
+  String err;
+  if (!ota::selectPrevious(err)) {
+    sendError(req, 400, err);
+    return;
+  }
+  sendOk(req);
+  restartAt = millis() + 1000;
+  if (!restartAt) restartAt = 1;
+}
+
+// Every /api/* request and the /ws upgrade need a session, except the
+// login endpoints. A default password only allows setting a new one.
+void requireLogin(AsyncWebServerRequest* req, ArMiddlewareNext next) {
+  const String& url = req->url();
+  const bool guarded = url.startsWith("/api/") || url == "/ws";
+  if (!guarded || url == "/api/login" || url == "/api/session") return next();
+  const auth::Status status = auth::check(sessionToken(req));
+  if (status == auth::Status::None) return sendError(req, 401, "login_required");
+  if (status == auth::Status::MustChange && url != "/api/password" && url != "/api/logout")
+    return sendError(req, 403, "password_change_required");
+  next();
+}
+
+// ---------------------------------------------------------------------------
 // setup
 // ---------------------------------------------------------------------------
 
@@ -820,8 +964,13 @@ void webapi::begin() {
   inputs.onChange = pushInput;
   automation.onRule = pushRule;
 
+  server.addMiddleware(requireLogin);
   ws.onEvent(onWsEvent);
   server.addHandler(&ws);
+  server.on("/api/session", HTTP_GET, handleSession);
+  server.on("/api/firmware-previous", HTTP_POST, handleFirmwarePrevious);
+  server.on("/api/firmware", HTTP_POST, handleFirmwareDone, onFirmwareUpload);
+  server.on("/api/logout", HTTP_POST, handleLogout);
 
   server.on("/api/rs485test", HTTP_GET, [](AsyncWebServerRequest* req) {
     const char* requested = req->hasParam("req") ? req->getParam("req")->value().c_str() : nullptr;
@@ -871,6 +1020,8 @@ void webapi::begin() {
   jsonPost("/api/profile-recommendation", [](AsyncWebServerRequest* r, JsonVariant v) {
     handleProfileRecommendation(r, v);
   }, 128);
+  jsonPost("/api/login", [](AsyncWebServerRequest* r, JsonVariant v) { handleLogin(r, v); }, 512);
+  jsonPost("/api/password", [](AsyncWebServerRequest* r, JsonVariant v) { handlePassword(r, v); }, 512);
   jsonPost("/api/unlock", [](AsyncWebServerRequest* r, JsonVariant v) {
     bool ok = v["password"].is<const char*>() &&
               settings.uiPassword == v["password"].as<const char*>();

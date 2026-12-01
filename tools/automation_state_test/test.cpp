@@ -397,6 +397,34 @@ void profileCompatibility() {
   tested.checkProfile(lv, report.to<JsonArray>());
   CHECK(report[0]["ok"] == true && report[1]["ok"] == true && report[2]["ok"] == true);
 }
+// The user's setup: one rule switches peak shaving on with gpio4, a second
+// one switches it off with !gpio4 (both keep state, switch item with swBit).
+void onOffRulePair() {
+  setup(false, true);
+  inputs.list[0].id = "gpio4";
+  Automation tested;
+  const char* on = R"([{"type":"write","key":"grid_peak_shaving_switch","value":true}])";
+  const char* off = R"([{"type":"write","key":"grid_peak_shaving_switch","value":false}])";
+  std::vector<String> warnings;
+  CHECK(applyRules(tested, "[" + ruleJson("gpio4", on, "[]", "state", 0, 0, 0, "") + "," +
+      ruleJson("!gpio4", off, "[]", "state", 0, 0, 0, "") + "]", &warnings));
+  CHECK(warnings.size() == 1);
+  tick(tested, 0);
+  CHECK(attempts.size() == 1 && attempts[0].value == 0);   // off rule applies at boot
+  inputs.list[0].state = true; tick(tested, 1000);
+  CHECK(attempts.size() == 2 && attempts[1].value == 1);
+  inputs.list[0].state = false; tick(tested, 2000);
+  CHECK(attempts.size() == 3 && attempts[2].value == 0);
+  inputs.list[0].state = true; tick(tested, 3000);
+  inputs.list[0].state = false; tick(tested, 4000);
+  CHECK(attempts.size() == 5 && attempts[4].value == 0);
+
+  // Only the "on" rule enabled: nothing describes the OFF state.
+  tested.rules[1].enabled = false;
+  inputs.list[0].state = true; tick(tested, 5000);
+  inputs.list[0].state = false; tick(tested, 6000);
+  CHECK(attempts.size() == 6 && attempts[5].value == 1);
+}
 }  // namespace
 
 ModbusEngine engine;
@@ -440,7 +468,7 @@ int main() {
   periodicReconcile(); relaysAreKeptToo(); emptyBranchDoesNotLoop(); disableAndEnable();
   staleValuesAreUnknown(); eventModeKeepsItsBaseline(); legacyRulesMigrate();
   singleInverterAndConflicts(); commonNamesAndTime(); inverterClockFallback();
-  dryRunDescribesActions(); profileCompatibility();
+  dryRunDescribesActions(); profileCompatibility(); onOffRulePair();
   std::remove("artifacts/host_tests/automation-profile.json");
   std::cout << "Automation keep-state/event mode integration tests passed\n";
 }

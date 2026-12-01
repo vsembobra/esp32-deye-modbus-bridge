@@ -573,6 +573,65 @@ try {
     }
   }
 
+  async function firmwareCardCheck() {
+    const evaluate = async (expression) => (await cdp.call('Runtime.evaluate',
+      {expression, returnByValue:true, awaitPromise:true})).result.value;
+    await cdp.call('Page.navigate', {url:`http://127.0.0.1:${port}/?firmware#sys`});
+    await sleep(1200);
+    const card = await evaluate(`JSON.stringify({text: document.querySelector('.firmware')?.textContent || '',
+      upload: !!document.querySelector('.firmware input[type=file]'),
+      previous: !!document.querySelector('.firmware-previous')})`).then(JSON.parse);
+    console.log('firmware-card', card.text.slice(0, 80));
+    if (!card.text.includes('mock-1.0') || !card.upload || !card.previous)
+      throw new Error('firmware card is missing its version, upload or rollback control');
+  }
+
+  async function loginCheck() {
+    const post = (path, body) => fetch(`http://127.0.0.1:${port}${path}`, {method:'POST',
+      headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+    const evaluate = async (expression) => (await cdp.call('Runtime.evaluate',
+      {expression, returnByValue:true, awaitPromise:true})).result.value;
+    const fill = (selector, value) => evaluate(`(() => { const el = document.querySelector('${selector}');
+      el.value = ${JSON.stringify(value)}; el.dispatchEvent(new Event('input', {bubbles:true})); })()`);
+    const submit = (form) => evaluate(`document.querySelector('${form} button[type=submit]').click()`);
+    const view = () => evaluate(`JSON.stringify({login: !!document.querySelector('.login-form'),
+      change: !!document.querySelector('.password-form.card'), nav: document.querySelectorAll('nav button').length,
+      error: document.querySelector('.rule-error')?.textContent || ''})`).then(JSON.parse);
+    await post('/api/__mock_auth', {enforce: true});
+    try {
+      await cdp.call('Page.navigate', {url:`http://127.0.0.1:${port}/?login#dash`});
+      await sleep(1000);
+      let state = await view();
+      if (!state.login || state.nav) throw new Error(`login form missing: ${JSON.stringify(state)}`);
+      await fill('.login-form input[name=username]', 'admin');
+      await fill('.login-form input[name=password]', 'wrong');
+      await sleep(50); await submit('.login-form'); await sleep(300);
+      state = await view();
+      if (!state.login || !state.error.includes('wrong')) throw new Error('wrong password was accepted');
+      await fill('.login-form input[name=password]', 'admin');
+      await sleep(50); await submit('.login-form'); await sleep(400);
+      state = await view();
+      if (!state.change || state.nav) throw new Error(`default password did not force a change: ${JSON.stringify(state)}`);
+      await fill('.password-form input[name=current]', 'admin');
+      await fill('.password-form input[name=new-password]', 'Str0ng-pass');
+      await fill('.password-form input[name=confirm-password]', 'Str0ng-pas');
+      await sleep(50); await submit('.password-form'); await sleep(200);
+      state = await view();
+      if (!state.change || !state.error.includes('match')) throw new Error('password mismatch was not caught');
+      await fill('.password-form input[name=confirm-password]', 'Str0ng-pass');
+      await sleep(50); await submit('.password-form'); await sleep(800);
+      state = await view();
+      if (state.login || state.change || state.nav < 5) throw new Error(`app did not open after the change: ${JSON.stringify(state)}`);
+      await cdp.call('Page.navigate', {url:`http://127.0.0.1:${port}/?login-reload#dash`});
+      await sleep(1000);
+      state = await view();
+      if (state.login || state.nav < 5) throw new Error('session did not survive a page reload');
+      console.log('login', 'default login -> forced password change -> app -> reload ok');
+    } finally {
+      await post('/api/__mock_auth', {enforce: false});
+    }
+  }
+
   async function ruleCompatibilityCheck() {
     const evaluate = async (expression) => (await cdp.call('Runtime.evaluate',
       {expression, returnByValue:true, awaitPromise:true})).result.value;
@@ -640,6 +699,8 @@ try {
   await inverterCheck();
   await automationCheck();
   await ruleCompatibilityCheck();
+  await firmwareCardCheck();
+  await loginCheck();
   await keepStateStatusCheck();
   await view('desktop', 1200, 900, false);
   }

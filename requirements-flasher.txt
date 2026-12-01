@@ -1,3 +1,5 @@
 # This version matches the repository's patched Arduino captive portal.
 # It also installs the tested PlatformIO, esptool, PyYAML and pyserial versions.
 esphome==2024.12.4
+# Reads the old LittleFS when the Full layout changes (settings migration).
+littlefs-python==0.19.0

@@ -42,6 +42,43 @@ def parse_partitions(data: bytes) -> tuple[Partition, ...]:
     raise ValueError("Таблица разделов не завершена контрольной суммой.")
 
 
+# Full layouts. The legacy one had a single factory app; the OTA layout has two
+# app slots and moves LittleFS. NVS stays at 0x9000/0x6000 in both.
+LEGACY_FULL = (Partition("nvs", 1, 2, 0x9000, 0x6000),
+               Partition("phy_init", 1, 1, 0xF000, 0x1000),
+               Partition("factory", 0, 0, 0x10000, 0x280000),
+               Partition("spiffs", 1, 0x82, 0x290000, 0x570000))
+
+
+def is_legacy_full(partitions: tuple[Partition, ...]) -> bool:
+    return tuple(partitions) == LEGACY_FULL
+
+
+def blank_otadata(build: Path, partitions: tuple[Partition, ...]) -> Image | None:
+    """An erased OTA selector makes the bootloader start app slot 0."""
+    otadata = next((p for p in partitions if p.kind == 1 and p.subtype == 0), None)
+    if not otadata:
+        return None
+    path = build / "flasher-otadata-blank.bin"
+    path.write_bytes(b"\xff" * otadata.size)
+    return Image(otadata.offset, path)
+
+
+def migrate_plan(build: Path, expected: tuple[Partition, ...]) -> list[Image]:
+    """Legacy Full -> OTA layout: new table, app, OTA selector and a
+    filesystem image that already contains the preserved settings. The
+    bootloader and NVS are not written."""
+    app = next((p for p in expected if p.kind == 0 and p.offset == 0x10000), None)
+    fs = next((p for p in expected if p.label == "spiffs"), None)
+    selector = blank_otadata(build, expected)
+    if not app or not fs or not selector:
+        raise ValueError("Новая разметка не содержит OTA-разделов.")
+    if not 0 < (build / "firmware.bin").stat().st_size <= app.size:
+        raise ValueError("Приложение не помещается в раздел прошивки.")
+    return [Image(0x8000, build / "partitions.bin"), Image(app.offset, build / "firmware.bin"),
+            selector, Image(fs.offset, build / "littlefs.bin")]
+
+
 def validate_full_memory(psram_code: int | None, external_8mb: bool) -> None:
     if psram_code == 2:
         raise ValueError("Обнаружена встроенная PSRAM 2 МБ; Full требует 8 МБ octal PSRAM.")
@@ -71,15 +108,19 @@ def flash_plan(flavor: str, mode: str, build: Path, expected: tuple[Partition, .
         return [Image(0xE000, boot_path), Image(app.offset, build / "firmware.bin")]
     if flavor != "full":
         raise ValueError("Неизвестный вариант прошивки.")
+    # A USB update/install must start slot 0 even if a network update had
+    # selected slot 1, so the OTA selector is reset after the app is written.
+    selector = blank_otadata(build, expected)
     if mode == "update":
-        return [Image(app.offset, build / "firmware.bin")]
+        return [Image(app.offset, build / "firmware.bin")] + ([selector] if selector else [])
     fs = next(p for p in expected if p.label == "spiffs")
-    return [Image(0, build / "bootloader.bin"), Image(0x8000, build / "partitions.bin"),
-            Image(app.offset, build / "firmware.bin"), Image(fs.offset, build / "littlefs.bin")]
+    images = [Image(0, build / "bootloader.bin"), Image(0x8000, build / "partitions.bin"),
+              Image(app.offset, build / "firmware.bin")]
+    return images + ([selector] if selector else []) + [Image(fs.offset, build / "littlefs.bin")]
 
 
 def flash_device(device, chip: str, images: list[Image], partitions: tuple[Partition, ...], mode: str):
-    if mode not in ("install", "update"):
+    if mode not in ("install", "update", "migrate"):
         raise ValueError("Неизвестный режим установки.")
     if device.chip != chip:
         raise ValueError(f"Выбран {chip}, а подключён {device.chip}. Запись отменена.")
@@ -95,7 +136,14 @@ def flash_device(device, chip: str, images: list[Image], partitions: tuple[Parti
             raise ValueError("Некорректный размер или пересечение образов.")
         end = image.offset + size
     protected = [p for p in partitions if p.kind == 1 and p.subtype != 0]
-    protected = protected if mode == "update" else []
+    if mode == "migrate":
+        # The layout change rewrites the filesystem (with preserved files);
+        # NVS and PHY data must stay byte-identical, the bootloader untouched.
+        protected = [p for p in partitions if p.kind == 1 and p.subtype in (1, 2)]
+        if any(image.offset < 0x8000 for image in images):
+            raise ValueError("Перенос настроек не записывает загрузчик.")
+    elif mode != "update":
+        protected = []
     if mode == "update":
         allowed = [p for p in partitions if p.kind == 0 or (p.kind == 1 and p.subtype == 0)]
         for image in images:
@@ -156,6 +204,9 @@ class SerialDevice:
 
     def digest(self, offset, size):
         return self.esp.flash_md5sum(offset, size).lower()
+
+    def read(self, offset, size):
+        return self.esp.read_flash(offset, size)
 
     def write(self, images):
         import esptool

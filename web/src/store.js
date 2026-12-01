@@ -11,6 +11,7 @@ export const devices = signal([]);
 export const inputs = signal([]);
 export const rules = signal([]);
 export const toasts = signal([]);        // [{id, ok, text}]
+export const session = signal(null);     // /api/session: {logged_in, must_change, user}
 
 async function req(path, opts) {
   const r = await fetch(path, opts);
@@ -25,8 +26,80 @@ async function req(path, opts) {
     );
     throw new Error(`corrupted response ${path} (${text.length} characters)`);
   }
+  // The gateway answers 401/403 for every API call until the user logs in
+  // or replaces the default password; the App then shows the right form.
+  if (r.status === 401 && data.error === 'login_required') {
+    session.value = { logged_in: false };
+    throw new Error('Please log in');
+  }
+  if (r.status === 403 && data.error === 'password_change_required') {
+    session.value = { ...(session.value || {}), logged_in: true, must_change: true };
+    throw new Error('Set a new password first');
+  }
   if (!r.ok || data.ok === false) throw new Error(data.error || `HTTP ${r.status}`);
   return data;
+}
+
+const postJson = (path, body) => req(path, {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify(body),
+});
+
+export async function loadSession() {
+  session.value = await req('/api/session');
+}
+
+export async function login(user, password) {
+  session.value = await postJson('/api/login', { user, password });
+}
+
+export async function logout() {
+  try { await postJson('/api/logout', {}); } finally { location.reload(); }
+}
+
+// Uploads a firmware .bin; onProgress(0..1). Resolves when the gateway has
+// verified the image and is about to reboot into it.
+export function uploadFirmware(file, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/firmware');
+    xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress?.(e.loaded / e.total); };
+    xhr.onerror = () => reject(new Error('Upload failed: connection lost'));
+    xhr.onload = () => {
+      let data = {};
+      try { data = JSON.parse(xhr.responseText); } catch { /* keep empty */ }
+      if (xhr.status === 401) session.value = { logged_in: false };
+      if (xhr.status === 200 && data.ok) resolve(data);
+      else reject(new Error(data.error || `HTTP ${xhr.status}`));
+    };
+    const form = new FormData();
+    form.append('firmware', file, file.name);
+    xhr.send(form);
+  });
+}
+
+// Waits until the gateway answers again after a reboot.
+export async function waitForGateway(timeoutMs = 120000) {
+  const end = Date.now() + timeoutMs;
+  await new Promise((resolve) => setTimeout(resolve, 4000));
+  while (Date.now() < end) {
+    try {
+      const r = await fetch('/api/session', { cache: 'no-store' });
+      if (r.ok) return true;
+    } catch { /* still rebooting */ }
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+  }
+  return false;
+}
+
+export async function selectPreviousFirmware() {
+  await postJson('/api/firmware-previous', {});
+}
+
+// Replaces the user name and password; other browsers are logged out.
+export async function changePassword(current, user, password) {
+  session.value = await postJson('/api/password', { current, user, password });
 }
 
 export function toast(text, ok = true) {
@@ -301,7 +374,10 @@ export function connectWs() {
     if (socket !== ws) return;
     socket = null;
     wsConnected.value = false;
-    setTimeout(connectWs, 2000);
+    // Reconnect only while logged in; a lost session shows the login form.
+    setTimeout(() => {
+      if (session.value?.logged_in && !session.value?.must_change) connectWs();
+    }, 2000);
   };
   ws.onmessage = (ev) => {
     let msg;

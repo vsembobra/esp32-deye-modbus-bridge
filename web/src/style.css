@@ -462,3 +462,15 @@ button.save { background: var(--green); border-color: var(--green); color: #0612
 .rule-compat { margin-top: 6px; }
 .rule-compat.ok { color: var(--green); }
 .rule-compat-row { font-size: 12px; margin-top: 4px; overflow-wrap: anywhere; }
+
+/* login */
+.login-form, .password-form { display: grid; gap: 8px; }
+.login-form, .password-form.card { max-width: 420px; margin: 24px auto; }
+.account .password-form { margin: 10px 0; }
+.account .logout { margin-top: 4px; }
+
+/* firmware update */
+.firmware-upload { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0; }
+.firmware-upload input[type=file] { flex: 1 1 200px; min-width: 0; }
+.firmware-progress { width: 100%; height: 10px; }
+.firmware-previous { margin-top: 6px; }
