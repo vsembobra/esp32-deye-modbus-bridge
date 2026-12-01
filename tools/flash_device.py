@@ -27,19 +27,19 @@ def parse_partitions(data: bytes) -> tuple[Partition, ...]:
         magic = struct.unpack_from("<H", record)[0]
         if magic == 0xEBEB:
             if not entries or record[2:16] != b"\xff" * 14 or record[16:] != hashlib.md5(data[:pos]).digest():
-                raise ValueError("Контрольная сумма таблицы разделов не совпадает.")
+                raise ValueError("Partition table checksum mismatch.")
             if any(b != 0xFF for b in data[pos + 32:]):
-                raise ValueError("Некорректный конец таблицы разделов.")
+                raise ValueError("Invalid end of the partition table.")
             return tuple(entries)
         if magic == 0xFFFF and not entries and all(b == 0xFF for b in data[pos:]):
             return ()
         if magic != 0x50AA:
-            raise ValueError("Некорректная запись таблицы разделов.")
+            raise ValueError("Invalid partition table entry.")
         _, kind, subtype, offset, size, label, flags = struct.unpack("<HBBII16sI", record)
         if flags:
-            raise ValueError("Зашифрованные разделы этим скриптом не поддерживаются.")
+            raise ValueError("Encrypted partitions are not supported by this script.")
         entries.append(Partition(label.split(b"\0", 1)[0].decode("ascii"), kind, subtype, offset, size))
-    raise ValueError("Таблица разделов не завершена контрольной суммой.")
+    raise ValueError("The partition table does not end with a checksum.")
 
 
 # Full layouts. The legacy one had a single factory app; the OTA layout has two
@@ -72,29 +72,29 @@ def migrate_plan(build: Path, expected: tuple[Partition, ...]) -> list[Image]:
     fs = next((p for p in expected if p.label == "spiffs"), None)
     selector = blank_otadata(build, expected)
     if not app or not fs or not selector:
-        raise ValueError("Новая разметка не содержит OTA-разделов.")
+        raise ValueError("The new layout has no OTA partitions.")
     if not 0 < (build / "firmware.bin").stat().st_size <= app.size:
-        raise ValueError("Приложение не помещается в раздел прошивки.")
+        raise ValueError("The application does not fit into the firmware partition.")
     return [Image(0x8000, build / "partitions.bin"), Image(app.offset, build / "firmware.bin"),
             selector, Image(fs.offset, build / "littlefs.bin")]
 
 
 def validate_full_memory(psram_code: int | None, external_8mb: bool) -> None:
     if psram_code == 2:
-        raise ValueError("Обнаружена встроенная PSRAM 2 МБ; Full требует 8 МБ octal PSRAM.")
+        raise ValueError("Embedded 2 MB PSRAM detected; Full needs 8 MB octal PSRAM.")
     if psram_code != 1 and not external_8mb:
-        raise ValueError("ROM не подтверждает PSRAM 8 МБ. Проверьте модель модуля и укажите --external-psram-8mb для внешней octal PSRAM 8 МБ.")
+        raise ValueError("The ROM does not report 8 MB PSRAM. Check the module model and pass --external-psram-8mb for external 8 MB octal PSRAM.")
 
 
 def flash_plan(flavor: str, mode: str, build: Path, expected: tuple[Partition, ...],
                current: tuple[Partition, ...]) -> list[Image]:
     if mode not in ("install", "update"):
-        raise ValueError("Неизвестный режим установки.")
+        raise ValueError("Unknown installation mode.")
     if mode == "update" and current != expected:
-        raise ValueError("Разметка платы отличается. Выберите первичную установку; она заменит старые настройки.")
+        raise ValueError("The board has a different flash layout. Choose install; it replaces the old settings.")
     app = next((p for p in expected if p.kind == 0 and p.offset == 0x10000), None)
     if not app or not 0 < (build / "firmware.bin").stat().st_size <= app.size:
-        raise ValueError("Приложение не помещается в раздел прошивки.")
+        raise ValueError("The application does not fit into the firmware partition.")
     if flavor == "lite":
         factory = build / "firmware.factory.bin"
         if mode == "install":
@@ -102,12 +102,12 @@ def flash_plan(flavor: str, mode: str, build: Path, expected: tuple[Partition, .
         # Reset OTA selection to app0 without touching ESPHome's NVS preferences.
         boot = factory.read_bytes()[0xE000:0x10000]
         if len(boot) != 0x2000 or not any(b != 0xFF for b in boot):
-            raise ValueError("В factory-образе отсутствует загрузочная OTA-метка.")
+            raise ValueError("The factory image has no OTA boot selector.")
         boot_path = build / "flasher-otadata.bin"
         boot_path.write_bytes(boot)
         return [Image(0xE000, boot_path), Image(app.offset, build / "firmware.bin")]
     if flavor != "full":
-        raise ValueError("Неизвестный вариант прошивки.")
+        raise ValueError("Unknown firmware flavor.")
     # A USB update/install must start slot 0 even if a network update had
     # selected slot 1, so the OTA selector is reset after the app is written.
     selector = blank_otadata(build, expected)
@@ -121,19 +121,19 @@ def flash_plan(flavor: str, mode: str, build: Path, expected: tuple[Partition, .
 
 def flash_device(device, chip: str, images: list[Image], partitions: tuple[Partition, ...], mode: str):
     if mode not in ("install", "update", "migrate"):
-        raise ValueError("Неизвестный режим установки.")
+        raise ValueError("Unknown installation mode.")
     if device.chip != chip:
-        raise ValueError(f"Выбран {chip}, а подключён {device.chip}. Запись отменена.")
+        raise ValueError(f"Selected {chip}, but {device.chip} is connected. Nothing was written.")
     if not images:
-        raise ValueError("Нет образов для записи.")
+        raise ValueError("No images to write.")
     minimum = max(p.offset + p.size for p in partitions)
     if device.capacity < minimum:
-        raise ValueError("На подключённой плате недостаточно flash для этой прошивки.")
+        raise ValueError("The connected board does not have enough flash for this firmware.")
     end = 0
     for image in sorted(images, key=lambda i: i.offset):
         size = image.path.stat().st_size
         if size == 0 or image.offset < end or image.offset + size > device.capacity:
-            raise ValueError("Некорректный размер или пересечение образов.")
+            raise ValueError("Invalid image size or overlapping images.")
         end = image.offset + size
     protected = [p for p in partitions if p.kind == 1 and p.subtype != 0]
     if mode == "migrate":
@@ -141,7 +141,7 @@ def flash_device(device, chip: str, images: list[Image], partitions: tuple[Parti
         # NVS and PHY data must stay byte-identical, the bootloader untouched.
         protected = [p for p in partitions if p.kind == 1 and p.subtype in (1, 2)]
         if any(image.offset < 0x8000 for image in images):
-            raise ValueError("Перенос настроек не записывает загрузчик.")
+            raise ValueError("The settings migration never writes the bootloader.")
     elif mode != "update":
         protected = []
     if mode == "update":
@@ -151,12 +151,12 @@ def flash_device(device, chip: str, images: list[Image], partitions: tuple[Parti
                 p.offset <= image.offset and image.offset + image.path.stat().st_size <= p.offset + p.size
                 for p in allowed
             ):
-                raise ValueError("Обновление может записывать только приложение и OTA-метку.")
+                raise ValueError("An update may only write the application and the OTA selector.")
     # Enforce preservation independently of the coordinator's generated plan.
     for part in protected:
         for image in images:
             if image.offset < part.offset + part.size and image.offset + image.path.stat().st_size > part.offset:
-                raise ValueError(f"Обновление пересекает раздел {part.label}.")
+                raise ValueError(f"The update overlaps partition {part.label}.")
     before = {p: device.digest(p.offset, p.size) for p in protected}
     selectors = [i for i in images if any(p.kind == 1 and p.subtype == 0 and p.offset == i.offset for p in partitions)]
     application_images = [i for i in images if i not in selectors]
@@ -169,7 +169,7 @@ def flash_device(device, chip: str, images: list[Image], partitions: tuple[Parti
         device.write(images)
     for p, digest in before.items():
         if device.digest(p.offset, p.size) != digest:
-            raise RuntimeError(f"После записи изменился защищённый раздел {p.label}; плата оставлена в загрузчике.")
+            raise RuntimeError(f"Protected partition {p.label} changed during the write; the board was left in the bootloader.")
 
 
 class SerialDevice:
@@ -188,7 +188,7 @@ class SerialDevice:
             self.esp = rom.run_stub()
             size = esptool.detect_flash_size(self.esp)
             if size is None:
-                raise ValueError("Не удалось определить поддерживаемый размер flash.")
+                raise ValueError("Could not detect a supported flash size.")
             self.capacity = esptool.flash_size_bytes(size)
             self.psram_code = self.esp.get_psram_cap() if self.chip == "esp32s3" else None
             return self
@@ -220,7 +220,7 @@ class SerialDevice:
         for image in images:
             actual = self.digest(image.offset, image.path.stat().st_size)
             if actual != hashlib.md5(image.path.read_bytes()).hexdigest():
-                raise RuntimeError(f"Не прошла проверка записанного образа {image.path.name}.")
+                raise RuntimeError(f"Verification of the written image {image.path.name} failed.")
 
     def __exit__(self, exc_type, exc, traceback):
         if self.esp:

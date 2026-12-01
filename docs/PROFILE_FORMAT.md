@@ -50,7 +50,7 @@ battery > 0 = discharging, grid > 0 = importing.
 2. `python3 tools/yaml2profile.py new_model.yaml`
 3. Upload `firmware/data/profiles/new_model.json` to the gateway
    (`pio run -t uploadfs`) — no firmware rebuild needed.
-4. Select the profile in the UI (Система → Инверторы).
+4. Select the profile in the UI (System → Inverter).
 
 ## Built-in Deye model variants
 

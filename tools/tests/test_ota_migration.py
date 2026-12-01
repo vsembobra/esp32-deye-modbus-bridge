@@ -128,7 +128,7 @@ class OtaUploadTests(unittest.TestCase):
         with self.assertRaisesRegex(OtaError, "wrong"):
             update(self.host, self.firmware, "admin", "nope", log=lambda *_: None)
         Handler.state["must_change"] = True
-        with self.assertRaisesRegex(OtaError, "пароль"):
+        with self.assertRaisesRegex(OtaError, "default password"):
             update(self.host, self.firmware, "admin", "s3cret-pass", log=lambda *_: None)
         self.assertFalse(Handler.state["uploaded"])
 

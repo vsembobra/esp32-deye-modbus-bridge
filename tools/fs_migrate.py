@@ -63,7 +63,7 @@ def read_user_files(device, offset: int, size: int, log=print) -> tuple[dict[str
                 files[name] = handle.read()
         except FileNotFoundError:
             continue
-    log(f"Прочитано блоков старой файловой системы: {len(context.cache)}.")
+    log(f"Read {len(context.cache)} blocks of the old filesystem.")
     return files, len(context.cache)
 
 

@@ -39,7 +39,7 @@ class Gateway:
     def login(self, user: str, password: str) -> None:
         session = self.call("/api/login", json.dumps({"user": user, "password": password}).encode())
         if session.get("must_change"):
-            raise OtaError("на шлюзе ещё стоит пароль по умолчанию: задайте свой пароль в веб-интерфейсе")
+            raise OtaError("the gateway still uses the default password: set your own in the web UI first")
 
     def state(self) -> dict:
         return self.call("/api/state")
@@ -57,15 +57,15 @@ def update(host: str, firmware_path: Path, user: str, password: str, log=print,
     """Returns the firmware status reported by the gateway after the reboot."""
     firmware = Path(firmware_path).read_bytes()
     if not firmware or firmware[0] != 0xE9:
-        raise OtaError(f"{firmware_path} не похож на образ прошивки ESP32")
+        raise OtaError(f"{firmware_path} does not look like an ESP32 firmware image")
     gateway = Gateway(host)
     gateway.login(user, password)
     before = gateway.state()
-    log(f"Шлюз {host}: версия {before.get('firmware', {}).get('version', '?')}, "
-        f"слот {before.get('firmware', {}).get('slot', '?')}")
-    log(f"Загрузка {len(firmware)} байт…")
+    log(f"Gateway {host}: version {before.get('firmware', {}).get('version', '?')}, "
+        f"slot {before.get('firmware', {}).get('slot', '?')}")
+    log(f"Uploading {len(firmware)} bytes…")
     gateway.upload(firmware, Path(firmware_path).name)
-    log("Образ принят и проверен шлюзом, перезагрузка…")
+    log("The gateway accepted and verified the image, rebooting…")
     deadline = time.monotonic() + reboot_timeout
     time.sleep(min(5.0, poll * 2))
     while time.monotonic() < deadline:
@@ -77,4 +77,4 @@ def update(host: str, firmware_path: Path, user: str, password: str, log=print,
         except (OtaError, OSError):
             pass  # still rebooting
         time.sleep(poll)
-    raise OtaError("шлюз не вернулся после перезагрузки; проверьте его локально")
+    raise OtaError("the gateway did not come back after the reboot; check it locally")
